@@ -48,7 +48,8 @@ ones:
   intermittents.
 - **Test Info** (`test.html`) — a deep dive on a single test
   (`?test=path/to/test`): failure/skip/crash history, per-run timings, and a
-  pass/fail breakdown across job configurations.
+  pass/fail breakdown across job configurations. A wpt file whose variants
+  (`?…`) are tests of their own is one page, a row per variant.
 - **Try Push Results** (`try.html`) — aggregates the failed tests from a single
   Try push, perma-fails first, matched against historical data.
 - **Failures** (`failures.html`) / **Crashes** (`crashes.html`) — failures

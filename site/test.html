@@ -113,6 +113,11 @@
             color: #7b1fa2;
         }
 
+        .harness-wpt {
+            background-color: #e0f2f1;
+            color: #00695c;
+        }
+
         .summary-stats {
             display: flex;
             gap: 20px;
@@ -535,6 +540,54 @@
             margin-left: 12px;
         }
 
+        /* A wpt file's Variants. Rows are Issue Details' `.issue-item`s,
+           opened in place. */
+        .issue-item[aria-expanded="true"] {
+            background-color: #eef3fb;
+        }
+
+        .issue-item:focus-visible {
+            outline: 2px solid #007bff;
+            outline-offset: -2px;
+        }
+
+        /* A badge's rate beside it, as in a job cell. */
+        .issue-item .badge-pct {
+            margin-left: 4px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        /* A variant's sections, under its row: a page within the page, its
+           sections flattened onto a tinted ground. */
+        #variants-section > .issue-section > .row-detail {
+            margin: 8px 0 16px;
+            padding: 12px;
+            border-radius: 6px;
+            background: #f6f8fa;
+        }
+
+        #variants-section .row-detail .section,
+        #variants-section .row-detail .summary-stats {
+            box-shadow: none;
+            border: 1px solid #e1e4e8;
+        }
+
+        .test-variant-line {
+            font-family: monospace;
+            font-size: 14px;
+            color: #333;
+            word-break: break-all;
+            margin-bottom: 6px;
+        }
+
+        .test-variant-label {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            font-size: 11px;
+            text-transform: uppercase;
+            color: #888;
+            margin-right: 8px;
+        }
+
         /* Phones. The job table and the runtime panel side by side leave the
            table a few pixels wide, and it is the most important thing on the
            page, so the panel moves under it, collapsed until its heading is
@@ -618,6 +671,6 @@
         <div id="content" style="display: none;"></div>
     </div>
 
-    <script type="module" src="./test.ts"></script>
+    <script type="module" src="./test-main.ts"></script>
 </body>
 </html>

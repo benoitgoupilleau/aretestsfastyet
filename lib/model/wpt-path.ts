@@ -36,6 +36,17 @@ export function stripWptVariant(path: string): string {
     return variantStart === -1 ? path : path.slice(0, variantStart);
 }
 
+/**
+ * A test path as its file and its variant: `a/b.html?c#d` -> `a/b.html`, `?c#d`.
+ *
+ * Only a wpt path has a variant. Every variant of one file is a test of its own,
+ * with its own runs, so this is what groups them back under their file.
+ */
+export function splitWptVariant(path: string): { file: string; variant: string } {
+    const file = isWptPath(path) ? stripWptVariant(path) : path;
+    return { file, variant: path.slice(file.length) };
+}
+
 /** A wpt path splits before its variant, which can contain a `/`: `a.html?u=/b.html`. */
 export function splitTestPath(path: string): { directory: string; name: string } {
     const end = isWptPath(path) ? stripWptVariant(path).length : path.length;

@@ -6068,9 +6068,15 @@ function computeTestStats(file, testId, options = {}) {
     }
     addEntry(stats, classifyStatus(entry.status).kind, entry, count2);
   }
-  stats.runCount = stats.passCount + stats.failCount + stats.timeoutCount + stats.crashCount + stats.expectedFailCount;
-  stats.passRate = stats.runCount > 0 ? (stats.passCount + stats.expectedFailCount) / stats.runCount * 100 : null;
-  return stats;
+  return statsFromCounts(stats);
+}
+function statsFromCounts(counts) {
+  const runCount = counts.passCount + counts.failCount + counts.timeoutCount + counts.crashCount + counts.expectedFailCount;
+  return {
+    ...counts,
+    runCount,
+    passRate: runCount > 0 ? (counts.passCount + counts.expectedFailCount) / runCount * 100 : null
+  };
 }
 function addEntry(stats, kind, entry, count2) {
   switch (kind) {
@@ -13395,7 +13401,7 @@ var REJECTED_GLOBALS = Object.fromEntries(
 var PLANNED_COMMANDS = {};
 function version() {
   if (true) {
-    return "2026.12.09 08:16 UTC";
+    return "2026.12.09 07:52 UTC";
   }
   try {
     const root = dirname(dirname(fileURLToPath(import.meta.url)));

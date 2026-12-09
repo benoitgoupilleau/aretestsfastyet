@@ -77,10 +77,14 @@
 
 import { type DecodedTimingFile, type RunEntry } from '../lib/formats/decode.ts';
 import { formatDurationMs } from '../lib/model/duration.ts';
+import { type Harness, isHarness } from '../lib/model/harness.ts';
 import { extractPlatform } from '../lib/model/job-name.ts';
 import { classifyStatus } from '../lib/model/status.ts';
+import { searchfoxUrl } from '../lib/links.ts';
 import { displaySkipMessage, skipReason } from '../lib/model/skips.ts';
+import { splitTestPath, splitWptVariant } from '../lib/model/wpt-path.ts';
 import { type ConfigCoverage, coverageOf } from '../lib/query/coverage.ts';
+import { type IssueRow, findIssues } from '../lib/query/issues.ts';
 import {
     type TestIssue,
     CRASH_NO_SIGNATURE,
@@ -88,7 +92,7 @@ import {
     TIMEOUT_MESSAGE,
     buildTestIssues,
 } from '../lib/query/test-issues.ts';
-import { type TestStats } from '../lib/query/test-stats.ts';
+import { type TestStats, statsFromCounts } from '../lib/query/test-stats.ts';
 
 /**
  * `coverageOf`'s rows, put back into the order the page's own walk produced
@@ -571,8 +575,16 @@ export function computeDisplayMappings(configs: readonly ConfigCoverage[]): Disp
  *
  * `expectedFailCount` stays in `passes`, as on the old page (`old/test.html:2625`),
  * so every badge percentage is unchanged; `expectedFails` only picks the badge.
+ *
+ * Takes the six counters only, which a `lib/query/issues.ts` row has too: a
+ * variant of a wpt file is badged as a cell of the job table is.
  */
-function outcomesOfConfig(config: ConfigCoverage): Outcomes {
+function outcomesOfConfig(
+    config: Pick<
+        ConfigCoverage,
+        'passCount' | 'expectedFailCount' | 'failCount' | 'timeoutCount' | 'crashCount' | 'skipCount'
+    >
+): Outcomes {
     return {
         passes: config.passCount + config.expectedFailCount,
         expectedFails: config.expectedFailCount,
@@ -602,14 +614,18 @@ export function displayVariantOf(mappings: DisplayMappings, jobName: string): st
  * mochitest's page, `debug-xpcshell-msix` is `debug msix` on an xpcshell test's.
  * The space, not a dash, where the harness was, so the label does not read as
  * a job name. A variant without the harness in it is returned unchanged.
+ *
+ * The harness is named in a job by its `jobToken`, which can be several
+ * dash-separated words: `debug-web-platform-tests-nofis` is `debug nofis`.
  */
 export function variantLabel(variant: string, harness: string): string {
     const parts = variant.split('-');
-    const at = parts.indexOf(harness);
+    const token = (isHarness(harness) ? TEST_PAGE_HARNESSES[harness].jobToken : harness).split('-');
+    const at = parts.findIndex((_, start) => token.every((word, i) => parts[start + i] === word));
     if (at === -1) {
         return variant;
     }
-    return [parts.slice(0, at).join('-'), parts.slice(at + 1).join('-')]
+    return [parts.slice(0, at).join('-'), parts.slice(at + token.length).join('-')]
         .filter((part) => part !== '')
         .join(' ') || variant;
 }
@@ -2031,10 +2047,10 @@ export function formatCount(value: number): string {
 export interface TestView {
     /** The full path, as given. */
     testPath: string;
-    /** The filename — the `<h1>`. */
+    /** The filename, with its variant for a web-platform-test: what its markers say. */
     testName: string;
     /** The harness the data was actually found under. */
-    harness: string;
+    harness: Harness;
     /** Bugzilla component, or `null`. */
     component: string | null;
     /** `https://searchfox.org/...`. */
@@ -2067,6 +2083,36 @@ export interface TestViewMetadata {
 }
 
 /**
+ * `a/foo.html?url=/b/bar.html` -> `foo.html?url=/b/bar.html`, not `bar.html`.
+ *
+ * The name the profiler's markers carry, so it keeps the variant; the page
+ * itself shows `testFileNameOf` and the variant apart.
+ */
+export function testNameOf(testPath: string): string {
+    return splitTestPath(testPath).name;
+}
+
+/** `a/foo.html?url=/b/bar.html` -> `foo.html`: the file, without its variant. */
+export function testFileNameOf(testPath: string): string {
+    return splitTestPath(splitWptVariant(testPath).file).name;
+}
+
+/** The folders of a test's file, each with the path up to it, then the file's name. */
+export function testPathSegments(testPath: string): {
+    folders: { name: string; path: string }[];
+    name: string;
+} {
+    const { directory, name } = splitTestPath(splitWptVariant(testPath).file);
+    const folders: { name: string; path: string }[] = [];
+    let path = '';
+    for (const part of directory === '' ? [] : directory.split('/')) {
+        path = path === '' ? part : `${path}/${part}`;
+        folders.push({ name: part, path });
+    }
+    return { folders, name };
+}
+
+/**
  * Builds the whole view for a test that was found.
  *
  * The section order is fixed and is upstream's (`old/test.html:2452-2504`): header,
@@ -2081,12 +2127,13 @@ export function buildTestView(
         testId: number;
         testPath: string;
         component: string | null;
-        harness: string;
+        harness: Harness;
         stats: TestStats;
         metadata: TestViewMetadata;
     }
 ): TestView {
     const { testId, testPath, stats, metadata } = options;
+    const testName = testNameOf(testPath);
     // In the page's own walk order, not `coverageOf`'s sorted order: a tie in
     // the row sort is broken by this. See `coverageInPageOrder`.
     const configs = coverageInPageOrder(file, testId);
@@ -2098,16 +2145,14 @@ export function buildTestView(
 
     return {
         testPath,
-        testName: testPath.split('/').pop() ?? testPath,
+        testName,
         harness: options.harness,
         component: options.component,
-        searchfoxUrl: `https://searchfox.org/mozilla-central/source/${testPath}`,
-        dateRangeText:
-            metadata.startDate && metadata.endDate
-                ? `${metadata.days} days (${metadata.startDate} to ${metadata.endDate})`
-                : '',
+        searchfoxUrl: searchfoxUrl(testPath),
+        dateRangeText: dateRangeTextOf(metadata),
         jobTableDateInfo: jobTableDateInfo(metadata),
-        documentTitle: `${testPath.split('/').pop() ?? testPath} - Test Info`,
+        // The file: its variant is drawn apart, under the name.
+        documentTitle: `${testFileNameOf(testPath)} - Test Info`,
         stats,
         summary: summaryStats(stats),
         rates,
@@ -2123,6 +2168,13 @@ export function buildTestView(
     };
 }
 
+/** `21 days (2026-07-15 to 2026-08-04)`, or `''`: the status line under the header. */
+function dateRangeTextOf(metadata: TestViewMetadata): string {
+    return metadata.startDate && metadata.endDate
+        ? `${metadata.days} days (${metadata.startDate} to ${metadata.endDate})`
+        : '';
+}
+
 /**
  * The parenthesised date phrase in the job table's heading.
  *
@@ -2136,3 +2188,157 @@ function jobTableDateInfo(metadata: TestViewMetadata): string {
     }
     return metadata.date ?? '';
 }
+
+
+// --- badges ---------------------------------------------------------------
+
+/** One badge: `issue-badge ${badgeClass}`, its text, and a figure beside it. */
+export interface RowBadge {
+    /** `badge-fail`, `badge-expected-fail`… */
+    badgeClass: string;
+    /** `FAIL`, `EXPECTED FAIL`… */
+    label: string;
+    /** `12.3%`: drawn in the badge's `.badge-pct`, or `null` for none. */
+    detail: string | null;
+    tooltip: string | null;
+}
+
+/** A job-table badge as a row's. */
+export function rowBadgeOf(badge: CellBadge): RowBadge {
+    return {
+        badgeClass: `badge-${badge.kind}`,
+        label: badge.label,
+        detail: badge.percentText,
+        tooltip: badge.tooltip,
+    };
+}
+
+// --- runs -----------------------------------------------------------------
+
+/**
+ * Runs newest first, each dated only when its day is not that of the line
+ * above, so that a day's runs read as a group. Undated runs go last.
+ */
+export function datedRuns<T extends { date: string | null }>(
+    runs: readonly T[]
+): (T & { dateLabel: string })[] {
+    let last: string | null = null;
+    return [...runs]
+        .sort((a, b) => (b.date ?? '').localeCompare(a.date ?? ''))
+        .map((run) => {
+            const dateLabel = run.date === null || run.date === last ? '' : run.date;
+            last = run.date;
+            return { ...run, dateLabel };
+        });
+}
+
+// --- the variants of a wpt file -------------------------------------------
+
+/** A variant of a wpt file, as a row of its file's page. */
+export interface VariantRow {
+    /** The variant's test path: what finds its row, and what the row opens. */
+    path: string;
+    /** `?query`, or `(no variant)` for the file's own test. */
+    label: string;
+    runCount: number;
+    /** `8 runs`. */
+    countTooltip: string;
+    badges: RowBadge[];
+}
+
+/** The page of a file whose variants are tests: their totals, and a row each. */
+export interface FileView {
+    component: string | null;
+    /** `21 days (2026-07-15 to 2026-08-04)`, or `''`. */
+    dateRangeText: string;
+    summary: SummaryStat[];
+    healthy: boolean;
+    /** Those that failed first, then those expected to fail or skipped, then those that only passed. */
+    variants: VariantRow[];
+}
+
+/** Where a variant goes in its file's list. */
+function variantRank(row: IssueRow): number {
+    if (row.failCount + row.timeoutCount + row.crashCount > 0) {
+        return 0;
+    }
+    return row.expectedFailCount + row.skipCount > 0 ? 1 : 2;
+}
+
+/**
+ * The variants of a wpt file, each a row badged as a job-table cell is, and
+ * their sum as the summary.
+ *
+ * From the harness's 21-day issues file, which holds every test: the variants
+ * of one file hash into different buckets. A row's figures can therefore
+ * differ from those of the variant once open, which come from its bucket, when
+ * the two files were not published together.
+ *
+ * `null` when the file has no test.
+ */
+export function buildFileView(
+    file: DecodedTimingFile,
+    filePath: string,
+    metadata: TestViewMetadata
+): FileView | null {
+    const rows = findIssues(file, { keepClean: true, pathPrefix: filePath })
+        // The prefix alone would take `foo.htmlx` for `foo.html`.
+        .filter((row) => splitWptVariant(row.fullPath).file === filePath)
+        // Within a rank the worst first, then in the file's order.
+        .sort(
+            (a, b) =>
+                variantRank(a) - variantRank(b) || b.failRate - a.failRate || a.testId - b.testId
+        );
+    if (rows.length === 0) {
+        return null;
+    }
+
+    const total = (
+        field: 'passCount' | 'failCount' | 'timeoutCount' | 'crashCount' | 'expectedFailCount' | 'skipCount'
+    ): number => rows.reduce((sum, row) => sum + row[field], 0);
+    const stats = statsFromCounts({
+        family: file.family,
+        passCount: total('passCount'),
+        failCount: total('failCount'),
+        timeoutCount: total('timeoutCount'),
+        crashCount: total('crashCount'),
+        expectedFailCount: total('expectedFailCount'),
+        unknownCount: 0,
+        skipCount: total('skipCount'),
+        runIfSkipCount: 0,
+    });
+    return {
+        component: rows.find((row) => row.component !== null)?.component ?? null,
+        dateRangeText: dateRangeTextOf(metadata),
+        summary: summaryStats(stats),
+        healthy: passPercentageOf(stats) === 100,
+        variants: rows.map((row) => ({
+            path: row.fullPath,
+            label: splitWptVariant(row.fullPath).variant || '(no variant)',
+            runCount: row.runCount,
+            countTooltip: `${formatCount(row.runCount)} ${row.runCount === 1 ? 'run' : 'runs'}`,
+            badges: cellBadges(outcomesOfConfig(row), new Map()).map(rowBadgeOf),
+        })),
+    };
+}
+
+// --- what differs by harness ----------------------------------------------
+
+/** What the Test Info page does differently for a harness. */
+export interface TestPageHarness {
+    /** The harness's word in a job name, which `variantLabel` leaves out. */
+    jobToken: string;
+    /** Whether a test path can carry a variant, which makes its file a page of variants. */
+    variants: boolean;
+}
+
+/**
+ * What the page does per harness, so that a new harness is a row here rather
+ * than a branch in the page. A harness without a row does not compile.
+ */
+export const TEST_PAGE_HARNESSES: Readonly<Record<Harness, TestPageHarness>> = {
+    xpcshell: { jobToken: 'xpcshell', variants: false },
+    mochitest: { jobToken: 'mochitest', variants: false },
+    // A wpt job says `web-platform-tests`, never `wpt`.
+    wpt: { jobToken: 'web-platform-tests', variants: true },
+};

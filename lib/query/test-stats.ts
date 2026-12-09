@@ -158,17 +158,27 @@ export function computeTestStats(
         addEntry(stats, classifyStatus(entry.status).kind, entry, count);
     }
 
-    stats.runCount =
-        stats.passCount +
-        stats.failCount +
-        stats.timeoutCount +
-        stats.crashCount +
-        stats.expectedFailCount;
-    stats.passRate =
-        stats.runCount > 0
-            ? ((stats.passCount + stats.expectedFailCount) / stats.runCount) * 100
-            : null;
-    return stats;
+    return statsFromCounts(stats);
+}
+
+/**
+ * `TestStats` from its counters, with `runCount` and `passRate` derived from
+ * them — the one place those two are defined, for a caller that summed the
+ * counters itself (`test.html` adding up the variants of a wpt file).
+ */
+export function statsFromCounts(counts: Omit<TestStats, 'runCount' | 'passRate'>): TestStats {
+    const runCount =
+        counts.passCount +
+        counts.failCount +
+        counts.timeoutCount +
+        counts.crashCount +
+        counts.expectedFailCount;
+    return {
+        ...counts,
+        runCount,
+        passRate:
+            runCount > 0 ? ((counts.passCount + counts.expectedFailCount) / runCount) * 100 : null,
+    };
 }
 
 /** Adds one entry's `count` runs into the totals, by kind. */

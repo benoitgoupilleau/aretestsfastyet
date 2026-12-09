@@ -57,6 +57,7 @@ import {
     inDayRange,
     jobNameOfEntry,
     narrowEntryToConfig,
+    statsFromCounts,
 } from '../lib/query/test-stats.ts';
 import {
     canAttributeConfigs,
@@ -144,6 +145,28 @@ test('runCount excludes skips and passRate is null when nothing ran', () => {
     });
     assert.equal(empty.runCount, 0);
     assert.equal(empty.passRate, null);
+});
+
+test('statsFromCounts derives the run count and the pass rate as computeTestStats does', () => {
+    const counts = {
+        family: 'issues' as const,
+        passCount: 14,
+        failCount: 1,
+        timeoutCount: 2,
+        crashCount: 3,
+        expectedFailCount: 4,
+        unknownCount: 5,
+        skipCount: 8,
+        runIfSkipCount: 0,
+    };
+    // Skips and unknowns are not runs; an expected failure is, and passes.
+    assert.deepEqual(statsFromCounts(counts), { ...counts, runCount: 24, passRate: (18 / 24) * 100 });
+    const none = { passCount: 0, failCount: 0, timeoutCount: 0, crashCount: 0, expectedFailCount: 0 };
+    assert.equal(statsFromCounts({ ...counts, ...none }).passRate, null);
+
+    const identity = bucket.findTest(WINDOWS_TEST)!;
+    const { runCount, passRate, ...measured } = computeTestStats(bucket, identity.testId);
+    assert.deepEqual(statsFromCounts(measured), { ...measured, runCount, passRate });
 });
 
 test('the day range filters the aggregate rather than refetching', () => {

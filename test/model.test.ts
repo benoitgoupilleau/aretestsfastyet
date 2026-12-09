@@ -36,6 +36,7 @@ import { isTestFilePath, markerTestPath, normalizeTestPath } from '../lib/model/
 import {
     isWptTestPath,
     splitTestPath,
+    splitWptVariant,
     stripWptVariant,
     wptRepoPath,
     wptSourceFile,
@@ -844,6 +845,23 @@ test('a wpt path splits into directory and name before its variant', () => {
     for (const [path, directory, name] of cases) {
         assert.deepEqual(splitTestPath(path), { directory, name }, path);
         assert.equal(directory === '' ? name : `${directory}/${name}`, path);
+    }
+});
+
+test('a wpt path splits into its file and its variant, and no other path has a variant', () => {
+    const root = 'testing/web-platform/tests';
+    // [path, file, variant]
+    const cases: [string, string, string][] = [
+        [`${root}/dom/a.html`, `${root}/dom/a.html`, ''],
+        [`${root}/close-watcher/basic.html?dialog`, `${root}/close-watcher/basic.html`, '?dialog'],
+        [`${root}/x/foo.html?url=/common/bar.html`, `${root}/x/foo.html`, '?url=/common/bar.html'],
+        [`${root}/x/foo.html#/a/b`, `${root}/x/foo.html`, '#/a/b'],
+        [`${root}/x/foo.html?a=1&b=/c/#d/e`, `${root}/x/foo.html`, '?a=1&b=/c/#d/e'],
+        ['dom/base/test/test_foo.html', 'dom/base/test/test_foo.html', ''],
+        ['dom/base/odd?dir/test_foo.js', 'dom/base/odd?dir/test_foo.js', ''],
+    ];
+    for (const [path, file, variant] of cases) {
+        assert.deepEqual(splitWptVariant(path), { file, variant }, path);
     }
 });
 

@@ -125,24 +125,35 @@
  *     needs a *global* function, which is what tied the old page's rendering to
  *     module-scope globals, and removing them is what lets this file be a
  *     module at all.
+ *  6. **The harness badge says `XPCShell`, `Mochitest`, `WPT`**, the labels of
+ *     `HARNESS_LABELS` the other pages use, rather than the harness's id.
  *
  * Everything else — the section order, the two-level row sort, the badge
  * denominator excluding skips, the `run-if` exclusion, the search-form
  * fallback, the unique-substring auto-redirect — is reproduced, and the
  * reasoning for each lives next to the code that does it in
  * `site/test-view.ts`.
+ *
+ * One thing is not a port, and `test/test-page.test.ts` covers it: **the page
+ * of a wpt file whose variants are tests of their own.** The header names the
+ * file, a `Variants` section lists the variants, and the one open shows the
+ * sections above under its row. A variant's URL opens that page with it open,
+ * and opening another updates the URL.
  */
 
 import { bucketFileSuffix, bucketIndexForPath, decodeBucket } from '../lib/formats/buckets.ts';
 import type { BucketFile } from '../lib/formats/buckets.ts';
 import type { DecodedTimingFile } from '../lib/formats/decode.ts';
+import { type IssuesFile, decodeIssues } from '../lib/formats/issues.ts';
 import { parseTaskId } from '../lib/formats/tables.ts';
-import { resourceUsageProfileUrl } from '../lib/links.ts';
-import { detectHarness } from '../lib/model/harness.ts';
+import { resourceUsageProfileUrl, searchfoxUrl } from '../lib/links.ts';
+import { type Harness, HARNESSES, HARNESS_LABELS, detectHarness } from '../lib/model/harness.ts';
+import { withChunkSuffix } from '../lib/model/job-name.ts';
+import { splitWptVariant } from '../lib/model/wpt-path.ts';
 import { classifyStatus } from '../lib/model/status.ts';
 import { displaySkipMessage } from '../lib/model/skips.ts';
 import {
-    type TestPathsSource,
+    type LoadedTestFile,
     CANDIDATE_LIMIT,
     collectTestPaths,
     matchTestPaths,
@@ -151,7 +162,7 @@ import {
 } from '../lib/query/test-lookup.ts';
 import { computeTestStats } from '../lib/query/test-stats.ts';
 import { el } from './drilldown-render.ts';
-import { copyToClipboard, taskPageUrl } from './test-link.ts';
+import { copyToClipboard, taskPageUrl, testPageUrl } from './test-link.ts';
 // The `tests.html` URL builders, from the page that owns that URL shape.
 import { folderPageUrl } from './tests-view.ts';
 import { type ChartColour, CHART_COLOURS } from './chart-colours.ts';
@@ -159,24 +170,30 @@ import {
     type CellBadge,
     type DailyRate,
     type DisplayMappings,
+    type FileView,
     type Histogram,
     type Issue,
     type IssueAttribution,
     type JobCell,
     type Outcomes,
+    type RowBadge,
     type RuntimePanel,
     type Selection,
     type SummaryStat,
     type TestView,
+    type VariantRow,
     CRASH_NO_SIGNATURE,
     FAILURE_NO_MESSAGE,
+    TEST_PAGE_HARNESSES,
     buildDayCellMatrix,
+    buildFileView,
     buildIssueAttribution,
     buildRuntimePanel,
     buildTestView,
     cellKey,
     collectDurations,
     computeHistogramBins,
+    datedRuns,
     dateOfDay,
     displayPlatformOf,
     displayVariantOf,
@@ -184,7 +201,11 @@ import {
     filteredCell,
     formatCount,
     issueFilterNotice,
+    rowBadgeOf,
     runtimeTitleFor,
+    testFileNameOf,
+    testNameOf,
+    testPathSegments,
     variantLabel,
 } from './test-view.ts';
 
@@ -197,8 +218,6 @@ import {
 declare global {
     /** `common-ui.js:22` — turns `[path:123]` in a failure message into a link. */
     function linkifyFailureMessage(message: string, testPath: string): string;
-    /** `common-ui.js:488` — sorts runs newest first and adds `dateHtml`. */
-    function prepareRunsForDisplay(runs: { date: string | null; dateHtml?: string }[]): void;
     /** `common-links.js:43` — the Treeherder URL for one job. */
     function getTreeherderJobUrl(
         instance: { taskId: string; retryId: string },
@@ -339,6 +358,8 @@ interface PageState {
     shiftAnchorDay: number | null;
     failureRateChart: ChartInstance | null;
     skipRateChart: ChartInstance | null;
+    /** Whether the pointer is inside the chart area; see `chartHover`. */
+    chartPointerInside: boolean;
     /** The rendered issue rows, for the filter. */
     issueRows: RenderedIssue[];
     /** Cache keys, so a mouse move that changes nothing does no work. */
@@ -395,7 +416,11 @@ function currentSelection(s: PageState): Selection {
 // --- the header ----------------------------------------------------------
 
 /**
- * The test header: name, harness badge, path, copy button, component.
+ * The test header: name, harness badge, variant, path, copy button, component.
+ *
+ * The name is the file's. A wpt variant (`?dialog`) is a line of its own under
+ * it, given only where no Variants list already names it, and the path stops at
+ * the file, which is what its Searchfox link opens.
  *
  * Rendered twice — once as a placeholder before the data arrives and once for
  * real — so it is one function taking the component as a parameter. The
@@ -403,13 +428,13 @@ function currentSelection(s: PageState): Selection {
  */
 function renderHeader(
     testPath: string,
-    harness: string,
-    component: string | Node | null
+    harness: Harness,
+    component: string | Node | null,
+    variant = ''
 ): HTMLElement {
-    const testName = testPath.split('/').pop() ?? testPath;
-    const heading = el('h1', { text: testName });
+    const heading = el('h1', { text: testFileNameOf(testPath) });
     heading.append(
-        el('span', { class: `harness-badge harness-${harness}`, text: harness })
+        el('span', { class: `harness-badge harness-${harness}`, text: HARNESS_LABELS[harness] })
     );
 
     const pathLine = el('div', { class: 'test-path-line' });
@@ -437,12 +462,23 @@ function renderHeader(
         text: '📋 Copy',
         title: 'Copy test path',
     });
+    // What the URL names when clicked: on a file's page, the variant open.
     copyButton.addEventListener('click', () => {
-        void copyToClipboard(testPath, copyButton);
+        const named = new URLSearchParams(window.location.search).get('test');
+        void copyToClipboard(named ?? testPath, copyButton);
     });
     pathLine.append(copyButton);
 
-    const header = el('div', { class: 'test-header', children: [heading, pathLine] });
+    const header = el('div', { class: 'test-header', children: [heading] });
+    if (variant !== '') {
+        header.append(
+            el('div', {
+                class: 'test-variant-line',
+                children: [el('span', { class: 'test-variant-label', text: 'variant' }), variant],
+            })
+        );
+    }
+    header.append(pathLine);
     if (component !== null) {
         const line = el('div', { class: 'component-line' });
         if (typeof component === 'string') {
@@ -471,27 +507,24 @@ function renderHeader(
  * double-click selects one segment rather than the whole line.
  */
 function pathSegments(testPath: string): Node[] {
-    const parts = testPath.split('/');
-    const fileName = parts.pop() ?? testPath;
+    const { folders, name } = testPathSegments(testPath);
     const nodes: Node[] = [];
-    let prefix = '';
-    for (const part of parts) {
-        prefix = prefix === '' ? part : `${prefix}/${part}`;
+    for (const folder of folders) {
         const link = el('a', {
             class: 'path-segment',
-            text: part,
-            title: `Tests in ${prefix}`,
-            href: folderPageUrl(prefix),
+            text: folder.name,
+            title: `Tests in ${folder.path}`,
+            href: folderPageUrl(folder.path),
         });
         nodes.push(link, el('span', { class: 'path-sep', text: '/' }));
     }
     nodes.push(
         el('a', {
             class: 'path-file',
-            text: fileName,
+            text: name,
             title: 'Open in Searchfox',
             attrs: {
-                href: `https://searchfox.org/mozilla-central/source/${testPath}`,
+                href: searchfoxUrl(testPath),
                 target: '_blank',
             },
         })
@@ -536,23 +569,7 @@ function renderJobTable(s: PageState): HTMLElement | null {
         return null;
     }
 
-    // `Pass/Fail by Job ` with a trailing space when the date span follows:
-    // upstream writes `Pass/Fail by Job${dateInfo ? ' <span…' : ''}`
-    // (`old/test.html:2709`), so the space belongs to the heading's own text node
-    // rather than being a separator node of its own. Appending it separately
-    // splits one text node into two, which the parsed-DOM diff reports and a
-    // reader cannot see. Found that way.
-    const heading = el('h2', {
-        text: s.view.jobTableDateInfo === '' ? 'Pass/Fail by Job' : 'Pass/Fail by Job ',
-    });
-    if (s.view.jobTableDateInfo !== '') {
-        heading.append(
-            el('span', {
-                text: `(${s.view.jobTableDateInfo})`,
-                attrs: { style: 'font-size: 12px; color: #888; font-weight: normal;' },
-            })
-        );
-    }
+    const heading = headingWithDate('Pass/Fail by Job', s.view.jobTableDateInfo);
 
     const headRow = el('tr', { children: [el('th', { text: 'Job' })] });
     for (const header of jobTable.platformHeaders) {
@@ -579,6 +596,54 @@ function renderJobTable(s: PageState): HTMLElement | null {
         children: [el('thead', { children: [headRow] }), body],
     });
     return el('div', { class: 'section', children: [heading, table] });
+}
+
+/**
+ * A section's heading and its date phrase: `Pass/Fail by Job (21 days, …)`.
+ *
+ * With a trailing space when the date span follows: upstream writes
+ * `Pass/Fail by Job${dateInfo ? ' <span…' : ''}` (`old/test.html:2709`), so the
+ * space belongs to the heading's own text node rather than being a separator
+ * node of its own. Appending it separately splits one text node into two,
+ * which the parsed-DOM diff reports and a reader cannot see. Found that way.
+ */
+function headingWithDate(text: string, dateInfo: string): HTMLElement {
+    const heading = el('h2', { text: dateInfo === '' ? text : `${text} ` });
+    if (dateInfo !== '') {
+        heading.append(
+            el('span', {
+                text: `(${dateInfo})`,
+                attrs: { style: 'font-size: 12px; color: #888; font-weight: normal;' },
+            })
+        );
+    }
+    return heading;
+}
+
+/**
+ * One `.issue-badge`: its label, and its figure in a `.badge-pct` beside it —
+ * a job-table cell's, an issue's and a variant's alike.
+ */
+function renderBadge(
+    badge: RowBadge,
+    attrs?: Record<string, string>
+): { element: HTMLElement; detail: HTMLElement | null } {
+    const element = el('span', {
+        // Upstream writes `badge-fail "data-type=` with no space, which leaves
+        // a trailing space in the class value. See divergence 1.
+        class: `issue-badge ${badge.badgeClass}`,
+        title: badge.tooltip ?? undefined,
+        attrs,
+    });
+    let detail: HTMLElement | null = null;
+    if (badge.detail === null) {
+        element.textContent = badge.label;
+    } else {
+        element.append(el('span', { text: badge.label }));
+        detail = el('span', { class: 'badge-pct', text: badge.detail });
+        element.append(detail);
+    }
+    return { element, detail };
 }
 
 /**
@@ -624,21 +689,9 @@ function renderJobCell(s: PageState, cell: JobCell): HTMLTableCellElement {
             // Upstream joins the badges with `<br>`, which is what stacks them.
             badgesLayer.append(el('br'));
         }
-        const element = el('span', {
-            // Upstream writes `badge-fail "data-type=` with no space, which
-            // leaves a trailing space in the class value. See divergence 1.
-            class: `issue-badge badge-${badge.kind}`,
-            title: badge.tooltip,
-            attrs: { 'data-type': badge.kind },
+        const { element, detail: percent } = renderBadge(rowBadgeOf(badge), {
+            'data-type': badge.kind,
         });
-        let percent: HTMLElement | null = null;
-        if (badge.percentText === null) {
-            element.textContent = badge.label;
-        } else {
-            element.append(el('span', { text: badge.label }));
-            percent = el('span', { class: 'badge-pct', text: badge.percentText });
-            element.append(percent);
-        }
         badgesLayer.append(element);
         badges.set(badge.kind, { element, percent });
     }
@@ -866,13 +919,30 @@ function renderIssueDetails(s: PageState): HTMLElement | null {
     });
 }
 
+/** The row of an issue, and of a variant: a count, badges and a monospace message. */
+function renderIssueItem(options: {
+    count: string;
+    countTooltip: string | null;
+    badges: readonly RowBadge[];
+    message: string | HTMLElement;
+}): { item: HTMLElement; countSpan: HTMLElement } {
+    const countSpan = el('span', { class: 'issue-count', text: options.count });
+    if (options.countTooltip !== null) {
+        countSpan.title = options.countTooltip;
+    }
+    const message =
+        typeof options.message === 'string'
+            ? el('span', { class: 'issue-message', text: options.message })
+            : options.message;
+    const item = el('div', {
+        class: 'issue-item',
+        children: [countSpan, ...options.badges.map((badge) => renderBadge(badge).element), message],
+    });
+    return { item, countSpan };
+}
+
 /** One issue row, plus its collapsed chart and run list when expandable. */
 function renderIssue(s: PageState, issue: Issue, index: number): Node[] {
-    const countSpan = el('span', { class: 'issue-count', text: String(issue.count) });
-    if (issue.countTooltip !== null) {
-        countSpan.title = issue.countTooltip;
-    }
-
     const message = el('span', { class: 'issue-message' });
     if (issue.type === 'FAIL') {
         // `linkifyFailureMessage` escapes its own input and may return a link,
@@ -905,13 +975,11 @@ function renderIssue(s: PageState, issue: Issue, index: number): Node[] {
         message.append(...holder.childNodes);
     }
 
-    const item = el('div', {
-        class: 'issue-item',
-        children: [
-            countSpan,
-            el('span', { class: `issue-badge ${issue.badgeClass}`, text: issue.type }),
-            message,
-        ],
+    const { item, countSpan } = renderIssueItem({
+        count: String(issue.count),
+        countTooltip: issue.countTooltip,
+        badges: [{ badgeClass: issue.badgeClass, label: issue.type, detail: null, tooltip: null }],
+        message,
     });
     item.dataset['issueIndex'] = String(index);
 
@@ -991,7 +1059,6 @@ function toggleIssueRuns(
 interface RunInfo {
     jobName: string;
     date: string | null;
-    dateHtml?: string;
     taskLink: string;
     profileLink: string;
     crashLink: string | null;
@@ -1056,52 +1123,54 @@ function renderIssueRuns(s: PageState, issue: Issue, container: HTMLElement): vo
         container.append(el('span', { text: 'No matching runs found' }));
         return;
     }
+    container.append(
+        renderRunTable(
+            datedRuns(runs).map((run) => ({
+                dateLabel: run.dateLabel,
+                jobName: run.jobName,
+                taskLink: run.taskLink,
+                links: [
+                    { text: 'Profile', href: run.profileLink },
+                    ...(run.crashLink === null ? [] : [{ text: 'Crash', href: run.crashLink }]),
+                    ...(run.treeherderLink === null ? [] : [{ text: 'Job', href: run.treeherderLink }]),
+                ],
+            }))
+        )
+    );
+}
 
-    // `prepareRunsForDisplay` sorts newest first and computes the date cell's
-    // markup, showing a date only on the first row of each day.
-    prepareRunsForDisplay(runs);
+/** One line of a run table, with the links out of it. */
+interface RunRow {
+    dateLabel: string;
+    jobName: string;
+    /** The run's task page. */
+    taskLink: string;
+    links: { text: string; href: string }[];
+}
 
+/**
+ * The runs an issue opens to: newest first, dated on the first run of each
+ * day, the job linked to its task's page, then `View:` and the links out.
+ */
+function renderRunTable(rows: readonly RunRow[]): HTMLTableElement {
     const table = el('table');
-    for (const run of runs) {
-        const tr = el('tr');
-        // The date cell is `common-ui.js`'s markup, a `<td>` this row needs as
-        // its own child; parsing it through a template is what keeps it one.
-        const dateCell = document.createElement('template');
-        dateCell.innerHTML = run.dateHtml ?? '<td class="run-date"></td>';
-        tr.append(...dateCell.content.childNodes);
-
+    for (const row of rows) {
+        const tr = el('tr', { children: [el('td', { class: 'run-date', text: row.dateLabel })] });
         tr.append(
             el('td', {
                 class: 'run-job-name',
-                children: [
-                    el('a', {
-                        text: run.jobName,
-                        attrs: { href: run.taskLink, target: '_blank' },
-                    }),
-                ],
+                children: [el('a', { text: row.jobName, attrs: { href: row.taskLink, target: '_blank' } })],
             })
         );
-
-        const links: Node[] = [];
-        const push = (text: string, href: string): void => {
-            if (links.length > 0) {
-                links.push(document.createTextNode(' '));
-            }
-            links.push(el('a', { text, attrs: { href, target: '_blank' } }));
-        };
-        push('Profile', run.profileLink);
-        if (run.crashLink !== null) {
-            push('Crash', run.crashLink);
-        }
-        if (run.treeherderLink !== null) {
-            push('Job', run.treeherderLink);
-        }
         const viewCell = el('td', { class: 'view-links' });
-        viewCell.append(document.createTextNode('View: '), ...links);
+        for (const [index, link] of row.links.entries()) {
+            viewCell.append(index === 0 ? 'View: ' : ' ');
+            viewCell.append(el('a', { text: link.text, attrs: { href: link.href, target: '_blank' } }));
+        }
         tr.append(viewCell);
         table.append(tr);
     }
-    container.append(table);
+    return table;
 }
 
 /**
@@ -1145,6 +1214,23 @@ function issueMatchesEntryForRuns(
     }
 }
 
+/** The profiler link to a task's resource-usage profile, on the markers of this test. */
+function profileLinkOf(
+    testPath: string,
+    rawTaskId: string,
+    jobName: string,
+    date: string | null
+): string {
+    const { taskId, retryId } = parseTaskId(rawTaskId);
+    const profileUrl = resourceUsageProfileUrl(taskId, retryId, date);
+    const profileName = `${jobName} (${rawTaskId})`;
+    return (
+        `${getProfilerOrigin()}/from-url/${encodeURIComponent(profileUrl)}` +
+        `?profileName=${encodeURIComponent(profileName)}` +
+        `&markerSearch=${encodeURIComponent(testNameOf(testPath))}`
+    );
+}
+
 /**
  * The links for one run.
  *
@@ -1161,19 +1247,14 @@ function buildRunInfo(
     issueType: Issue['type'],
     minidump: string | null | undefined
 ): RunInfo {
-    const baseJobName = s.file.jobNameOfTaskIndex(taskIdIndex) ?? '';
-    const chunk = s.raw.taskInfo.chunks?.[taskIdIndex];
-    const jobName = chunk === null || chunk === undefined ? baseJobName : `${baseJobName}-${chunk}`;
+    const jobName = withChunkSuffix(
+        s.file.jobNameOfTaskIndex(taskIdIndex) ?? '',
+        s.raw.taskInfo.chunks?.[taskIdIndex] ?? null
+    );
     const { taskId, retryId } = parseTaskId(rawTaskId);
 
     const date = dateOfDay(s.raw.metadata.startTime, day);
-    const profileUrl = resourceUsageProfileUrl(taskId, retryId, date);
-    const profileName = `${jobName} (${rawTaskId})`;
-    const testName = s.testPath.split('/').pop() ?? s.testPath;
-    const profileLink =
-        `${getProfilerOrigin()}/from-url/${encodeURIComponent(profileUrl)}` +
-        `?profileName=${encodeURIComponent(profileName)}` +
-        `&markerSearch=${encodeURIComponent(testName)}`;
+    const profileLink = profileLinkOf(s.testPath, rawTaskId, jobName, date);
 
     let crashLink: string | null = null;
     if (issueType === 'CRASH' && minidump !== null && minidump !== undefined) {
@@ -1323,9 +1404,6 @@ function rateRows(rates: readonly DailyRate[]): RateRow[] {
     });
 }
 
-/** Whether the pointer is inside the chart area; see `chartHover`. */
-let chartPointerInside = false;
-
 /**
  * Builds the two daily-rate charts and wires the whole chart area.
  *
@@ -1346,7 +1424,7 @@ function createDailyCharts(s: PageState): void {
         // Chart.js fires `onHover` from `chart.update()` too, which lands here
         // after the pointer has already left. Upstream guards with the same
         // flag (`old/test.html:1249`).
-        if (!chartPointerInside) {
+        if (!s.chartPointerInside) {
             return;
         }
         if (event.native) {
@@ -1554,7 +1632,7 @@ function wireChartArea(s: PageState): void {
     };
 
     chartArea.addEventListener('mousemove', (event) => {
-        chartPointerInside = true;
+        s.chartPointerInside = true;
         if (insidePlotArea(event)) {
             return;
         }
@@ -1565,7 +1643,7 @@ function wireChartArea(s: PageState): void {
         }
     });
     chartArea.addEventListener('mouseleave', () => {
-        chartPointerInside = false;
+        s.chartPointerInside = false;
         if (s.hoveredDay !== null) {
             s.hoveredDay = null;
             updateSelection(s);
@@ -2168,20 +2246,15 @@ function updateRuntimeForSelection(s: PageState): void {
 // --- the search form -----------------------------------------------------
 
 /**
- * The union of every test path in both harnesses' 21-day aggregates.
+ * The union of every test path in every harness's 21-day aggregate.
  *
- * `loadAllTestPaths` (`old/test.html:2814`). Both files, because the autocomplete
+ * `loadAllTestPaths` (`old/test.html:2814`). Every file, because the autocomplete
  * should find a test whichever harness runs it — and because `detectHarness`
  * cannot be trusted to have guessed right, which is the same reason the loader
  * has a fallback.
  */
 async function loadAllTestPaths(): Promise<string[]> {
-    const files = await Promise.all(
-        ['xpcshell-issues.json', 'mochitest-issues.json'].map((name) =>
-            fetchData(name).then((r) => (r.ok ? (r.json() as Promise<TestPathsSource>) : null))
-        )
-    );
-    return collectTestPaths(files);
+    return collectTestPaths(await Promise.all(HARNESSES.map(loadIssuesFile)));
 }
 
 /**
@@ -2458,6 +2531,255 @@ function showSearchForm(options: { initialValue?: string; preloadedTests?: strin
         });
 }
 
+// --- the files, fetched once per page ------------------------------------
+//
+// Emptied by `start`, which a test calls once per page it loads.
+
+/** At most this many bucket files are kept parsed: each is tens of MB once parsed. */
+const BUCKETS_KEPT = 3;
+
+/** Bucket files by name, newest last: opening a variant again fetches nothing. */
+const buckets = new Map<string, Promise<LoadedTestFile<BucketFile> | null>>();
+
+/** Each harness's 21-day issues file, which lists every test. */
+const issuesFiles = new Map<Harness, Promise<IssuesFile | null>>();
+
+/** Chart.js, once loaded. */
+let chartJsReady: Promise<void> | null = null;
+
+/** The bucket file that holds a test, or `null` when it is not published. */
+function loadBucket(harness: Harness, testPath: string): Promise<LoadedTestFile<BucketFile> | null> {
+    const filename = `${harness}-${bucketFileSuffix(bucketIndexForPath(testPath))}.json`;
+    const kept = buckets.get(filename);
+    if (kept !== undefined) {
+        return kept;
+    }
+    const loaded = fetchData(filename).then(async (response) => {
+        if (!response.ok) {
+            return null;
+        }
+        const raw = (await response.json()) as BucketFile;
+        return { raw, decoded: decodeBucket(raw) };
+    });
+    buckets.set(filename, loaded);
+    // A failure is not kept: asking again fetches again.
+    loaded.catch(() => buckets.delete(filename));
+    for (const oldest of [...buckets.keys()].slice(0, -BUCKETS_KEPT)) {
+        buckets.delete(oldest);
+    }
+    return loaded;
+}
+
+/** A harness's issues file, or `null` when it is not published. Rejects on a file that is not JSON. */
+function loadIssuesFile(harness: Harness): Promise<IssuesFile | null> {
+    let loaded = issuesFiles.get(harness);
+    if (loaded === undefined) {
+        loaded = fetchData(`${harness}-issues.json`).then((response) =>
+            response.ok ? (response.json() as Promise<IssuesFile>) : null
+        );
+        issuesFiles.set(harness, loaded);
+    }
+    return loaded;
+}
+
+// --- a wpt file's page ------------------------------------------------------
+
+interface VariantsOptions {
+    /** Draws what a variant opens to into `into`, which sits under its row. */
+    open(variant: VariantRow, into: HTMLElement): void;
+    /** A variant has opened, or is about to close and lose what it drew. */
+    onToggle(variant: VariantRow, open: boolean): void;
+}
+
+interface RenderedVariants {
+    section: HTMLElement;
+    /** Opens the row of the variant at `path`, with `fill` drawing in place of `open`. */
+    reveal(path: string, fill: (into: HTMLElement) => void): void;
+}
+
+/**
+ * The Variants section: a row per variant, drawn as Issue Details draws an
+ * issue, with one open at a time. What a row opens to is drawn as it opens and
+ * removed as it closes.
+ */
+function renderVariants(variants: readonly VariantRow[], options: VariantsOptions): RenderedVariants {
+    const rows = el('div', { class: 'issue-section' });
+    const items = new Map<VariantRow, HTMLElement>();
+    let opened: { variant: VariantRow; detail: HTMLElement } | null = null;
+
+    const close = (): void => {
+        if (opened === null) {
+            return;
+        }
+        const { variant, detail } = opened;
+        options.onToggle(variant, false);
+        opened = null;
+        detail.remove();
+        items.get(variant)?.setAttribute('aria-expanded', 'false');
+    };
+    const open = (variant: VariantRow, fill: (into: HTMLElement) => void): void => {
+        close();
+        const detail = el('div', { class: 'row-detail' });
+        opened = { variant, detail };
+        const item = items.get(variant);
+        item?.setAttribute('aria-expanded', 'true');
+        item?.after(detail);
+        options.onToggle(variant, true);
+        fill(detail);
+    };
+    const toggle = (variant: VariantRow): void => {
+        if (opened?.variant === variant) {
+            close();
+        } else {
+            open(variant, (into) => options.open(variant, into));
+        }
+    };
+
+    for (const variant of variants) {
+        const { item } = renderIssueItem({
+            count: formatCount(variant.runCount),
+            countTooltip: variant.countTooltip,
+            badges: variant.badges,
+            message: variant.label,
+        });
+        item.setAttribute('role', 'button');
+        item.setAttribute('tabindex', '0');
+        item.setAttribute('aria-expanded', 'false');
+        item.addEventListener('click', () => {
+            // Selecting a variant to copy it must not toggle the row.
+            if ((window.getSelection()?.toString() ?? '') === '') {
+                toggle(variant);
+            }
+        });
+        item.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                toggle(variant);
+            }
+        });
+        items.set(variant, item);
+        rows.append(item);
+    }
+
+    return {
+        section: el('div', {
+            class: 'section',
+            id: 'variants-section',
+            children: [el('h2', { text: 'Variants' }), rows],
+        }),
+        reveal(path, fill) {
+            const variant = variants.find((candidate) => candidate.path === path);
+            if (variant !== undefined) {
+                open(variant, fill);
+            }
+        },
+    };
+}
+
+/**
+ * Makes the page its file's, when the file has variants: the file's header and
+ * totals, then a row per variant, one open at a time with its sections under
+ * it. The URL follows the variant open, or names the file when none is.
+ *
+ * `open` is a variant drawn already, from its own URL: its sections move under
+ * its row rather than being fetched and drawn again.
+ *
+ * False, leaving the page as it was, when the issues file cannot be read, or
+ * when it lists fewer than two variants — a single variant's page says it all —
+ * or not the one open.
+ */
+async function showFile(
+    harness: Harness,
+    filePath: string,
+    open: { path: string; sections: HTMLElement } | null
+): Promise<boolean> {
+    let fileView: FileView | null;
+    try {
+        const issues = await loadIssuesFile(harness);
+        if (issues === null) {
+            return false;
+        }
+        fileView = buildFileView(decodeIssues(issues), filePath, issues.metadata);
+    } catch (error) {
+        console.warn(
+            `Could not read ${harness}-issues.json, so the variants of ${filePath} are not listed:`,
+            error
+        );
+        return false;
+    }
+    if (
+        fileView === null ||
+        fileView.variants.length < 2 ||
+        (open !== null && !fileView.variants.some((variant) => variant.path === open.path))
+    ) {
+        return false;
+    }
+
+    // Bumped as a variant opens or closes, so that a load it outlived is dropped.
+    let generation = 0;
+    const openVariant = async (testPath: string, into: HTMLElement): Promise<void> => {
+        const mine = ++generation;
+        into.append(el('div', { class: 'status-line', text: 'Loading…' }));
+        let message: string;
+        try {
+            const loaded = await loadBucket(harness, testPath);
+            if (mine !== generation) {
+                return;
+            }
+            const identity = loaded?.decoded.findTest(testPath) ?? null;
+            if (loaded !== null && identity !== null) {
+                into.replaceChildren();
+                renderTest(into, {
+                    raw: loaded.raw,
+                    file: loaded.decoded,
+                    testId: identity.testId,
+                    testPath,
+                    component: identity.component,
+                    harness,
+                });
+                return;
+            }
+            // The issues file can be newer than the bucket.
+            message = `Not in its bucket file yet: ${testPath}`;
+        } catch (error) {
+            message = `Error loading data: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (mine === generation) {
+            const line = el('div', { class: 'status-line', text: message });
+            line.style.color = '#dc3545';
+            into.replaceChildren(line);
+        }
+    };
+
+    const variants = renderVariants(fileView.variants, {
+        open: (variant, into) => void openVariant(variant.path, into),
+        onToggle: (variant, isOpen) => {
+            if (!isOpen) {
+                generation++;
+                disposeTest();
+            }
+            // Replaced, not pushed: the page has no history of its own to go back through.
+            window.history.replaceState(
+                window.history.state,
+                '',
+                testPageUrl(isOpen ? variant.path : filePath)
+            );
+        },
+    });
+
+    const page: Node[] = [renderHeader(filePath, harness, fileView.component)];
+    if (fileView.dateRangeText !== '') {
+        page.push(el('div', { class: 'status-line', text: fileView.dateRangeText }));
+    }
+    page.push(renderSummary(fileView.summary), variants.section);
+    requireElement('content').replaceChildren(...page);
+    setFavicon(fileView.healthy ? HEALTHY : UNHEALTHY);
+    if (open !== null) {
+        variants.reveal(open.path, (into) => into.append(open.sections));
+    }
+    return true;
+}
+
 // --- loading -------------------------------------------------------------
 
 /**
@@ -2485,8 +2807,9 @@ async function loadTestData(): Promise<void> {
     }
 
     const harness = detectHarness(testPath);
-    const testName = testPath.split('/').pop() ?? testPath;
-    document.title = `${testName} - Test Info`;
+    const { variants } = TEST_PAGE_HARNESSES[harness];
+    const { file: filePath, variant } = splitWptVariant(testPath);
+    document.title = `${testFileNameOf(testPath)} - Test Info`;
 
     // The header, drawn from the URL before anything is fetched.
     const contentEl = requireElement('content');
@@ -2497,7 +2820,7 @@ async function loadTestData(): Promise<void> {
         text: `Loading ${harness} data...`,
     });
     contentEl.replaceChildren(
-        renderHeader(testPath, harness, componentValue),
+        renderHeader(testPath, harness, componentValue, variant),
         statusLine,
         // Non-breaking spaces, so the six boxes have their final height before
         // the numbers arrive and the page does not jump when they do.
@@ -2513,15 +2836,7 @@ async function loadTestData(): Promise<void> {
 
     try {
         const resolution = await resolveTest<BucketFile>(testPath, undefined, {
-            async loadBucket(bucketHarness, path) {
-                const chunkHex = bucketFileSuffix(bucketIndexForPath(path));
-                const response = await fetchData(`${bucketHarness}-${chunkHex}.json`);
-                if (!response.ok) {
-                    return null;
-                }
-                const raw = (await response.json()) as BucketFile;
-                return { raw, decoded: decodeBucket(raw) };
-            },
+            loadBucket,
             loadAllTestPaths,
             onStep: (message) => {
                 statusLine.textContent = message;
@@ -2539,14 +2854,33 @@ async function loadTestData(): Promise<void> {
                 );
                 return;
             }
-            render(
-                resolution.file.raw,
-                resolution.file.decoded,
-                resolution.identity.testId,
-                resolution.testPath,
-                resolution.identity.component,
-                resolution.harness
-            );
+            // `resolvedFrom` is null: this is the test of the URL, under its harness.
+            const { component } = resolution.identity;
+            contentEl.replaceChildren(renderHeader(testPath, harness, component, variant));
+            // A variant's sections are kept together, to move under its row.
+            const sections =
+                variant === '' ? contentEl : contentEl.appendChild(el('div', { class: 'variant-sections' }));
+            const s = renderTest(sections, {
+                raw: resolution.file.raw,
+                file: resolution.file.decoded,
+                testId: resolution.identity.testId,
+                testPath,
+                component,
+                harness,
+            });
+            setFavicon(s.view.healthy ? HEALTHY : UNHEALTHY);
+            if (variants && variant !== '') {
+                await showFile(harness, filePath, { path: testPath, sections });
+            }
+            return;
+        }
+
+        // A wpt file whose variants are tests, named without one — or with one
+        // its bucket does not have (yet), which then names the file.
+        if (variants && resolution.allTests !== null && (await showFile(harness, filePath, null))) {
+            if (variant !== '') {
+                window.history.replaceState(window.history.state, '', testPageUrl(filePath));
+            }
             return;
         }
 
@@ -2567,21 +2901,31 @@ async function loadTestData(): Promise<void> {
     }
 }
 
+/** A test found in its bucket file. */
+interface LoadedTest {
+    raw: BucketFile;
+    file: DecodedTimingFile;
+    testId: number;
+    testPath: string;
+    component: string | null;
+    harness: Harness;
+}
+
+/** The favicon's colours: every run passed, or not. */
+const HEALTHY = '#4caf50';
+const UNHEALTHY = '#ff9500';
+
 /**
- * Draws the whole page for a test that was found.
+ * Draws a test's sections into `into`, which is in the document, and makes
+ * them the live state.
  *
  * The section order is upstream's (`old/test.html:2452`): header, status line,
  * summary, Daily Issue Rates, the job table and runtime panel side by side,
- * Issue Details.
+ * Issue Details. The header is the caller's: on a wpt file's page it names
+ * the file, and the sections go under a variant's row.
  */
-function render(
-    raw: BucketFile,
-    file: DecodedTimingFile,
-    testId: number,
-    testPath: string,
-    component: string | null,
-    harness: string
-): void {
+function renderTest(into: HTMLElement, loaded: LoadedTest): PageState {
+    const { raw, file, testId, testPath, component, harness } = loaded;
     const stats = computeTestStats(file, testId);
     const view = buildTestView(file, {
         testId,
@@ -2638,16 +2982,13 @@ function render(
         shiftAnchorDay: null,
         failureRateChart: null,
         skipRateChart: null,
+        chartPointerInside: false,
         issueRows: [],
         lastRuntimeKey: 'overall',
     };
     state = s;
 
-    setFavicon(view.healthy ? '#4caf50' : '#ff9500');
-
-    const contentEl = requireElement('content');
-    contentEl.replaceChildren();
-    contentEl.append(renderHeader(testPath, harness, component));
+    const contentEl = into;
     if (view.dateRangeText !== '') {
         contentEl.append(el('div', { class: 'status-line', text: view.dateRangeText }));
     }
@@ -2765,11 +3106,32 @@ function render(
     }
 
     if (view.charts.hasIssues || view.charts.hasSkips) {
-        loadChartJs(() => {
-            Chart.register(DAY_COLUMN_HIGHLIGHT);
-            createDailyCharts(s);
+        void loadChartJs().then(() => {
+            // Not a variant closed while the library loaded.
+            if (state === s) {
+                createDailyCharts(s);
+            }
         });
     }
+    return s;
+}
+
+/** Lets the open test go: its charts, and the state that names it. */
+function disposeTest(): void {
+    if (state === null) {
+        return;
+    }
+    state.failureRateChart?.destroy();
+    state.skipRateChart?.destroy();
+    if (typeof Chart !== 'undefined') {
+        for (const { chart } of state.issueRows) {
+            const canvas = chart?.querySelector('canvas');
+            if (canvas) {
+                Chart.getChart(canvas)?.destroy();
+            }
+        }
+    }
+    state = null;
 }
 
 /**
@@ -2779,12 +3141,19 @@ function render(
  * skips draws no chart and should not pay for a 200 kB library to find that
  * out.
  */
-function loadChartJs(onReady: () => void): void {
-    const script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js';
-    script.async = true;
-    script.addEventListener('load', onReady);
-    document.head.append(script);
+function loadChartJs(): Promise<void> {
+    // Once per page, whatever the number of variants opened.
+    chartJsReady ??= new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js';
+        script.async = true;
+        script.addEventListener('load', () => {
+            Chart.register(DAY_COLUMN_HIGHLIGHT);
+            resolve();
+        });
+        document.head.append(script);
+    });
+    return chartJsReady;
 }
 
 /**
@@ -2800,10 +3169,20 @@ declare global {
         __testState?: () => PageState | null;
     }
 }
-window.__testState = () => state;
 
-void loadTestData().then(() => {
-    if (state !== null) {
-        window.__testView = state.view;
+/** Starts the page. `site/test-main.ts` calls it, so that a test can import this file. */
+export async function start(): Promise<void> {
+    // A second start in one process must not report the test of the first,
+    // nor be served the files of its page.
+    state = null;
+    buckets.clear();
+    issuesFiles.clear();
+    chartJsReady = null;
+    window.__testState = () => state;
+    await loadTestData();
+    // Through the accessor: the compiler cannot see `loadTestData` assign `state`.
+    const view = window.__testState()?.view;
+    if (view !== undefined) {
+        window.__testView = view;
     }
-});
+}
