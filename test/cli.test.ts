@@ -47,6 +47,7 @@ import { ExitCode } from '../cli/errors.ts';
 import { type CommandContext, captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { COMMAND_NAMES, run } from '../cli/main.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -2620,6 +2621,7 @@ test('harness inference follows detectHarness for every rule', async () => {
         ['netwerk/test/unit/test_bug1195415.js', 'xpcshell'],
         ['some/dir/browser_foo.html', 'mochitest'],
         ['toolkit/content/tests/chrome/test_menupopup_scroll_amount.xhtml', 'mochitest'],
+        ['dom/base/test/test_treewalker_nextsibling.xml', 'mochitest'],
         ['no_prefix.js', 'xpcshell'],
         ['test_at_root.html', 'mochitest'],
     ];
@@ -3012,18 +3014,18 @@ function profileWith(
         message?: string;
         color?: string;
         signature?: string;
-        /** For `TestStatus`: the marker name, `FAIL` (default) or `ERROR`. */
-        markerName?: 'FAIL' | 'ERROR';
+        /** For `TestStatus`: the marker name, `FAIL` when absent. */
+        markerName?: 'FAIL' | 'ERROR' | 'KNOWN-FAIL';
         start: number;
         end: number;
     }[]
 ): string {
     // Index 0 is `test`; `FAIL` and `ERROR` get their own indexes so a
     // `TestStatus` marker can be named one of them, as the harness names them.
-    const stringArray = ['test', 'other', 'FAIL', 'ERROR'];
+    const stringArray = ['test', 'other', 'FAIL', 'ERROR', 'KNOWN-FAIL'];
     const nameIndexOf = (entry: (typeof entries)[number]): number => {
         if (entry.type === 'Test') return 0;
-        if (entry.type === 'TestStatus') return entry.markerName === 'ERROR' ? 3 : 2;
+        if (entry.type === 'TestStatus') return stringArray.indexOf(entry.markerName ?? 'FAIL');
         return 1;
     };
     const data = entries.map((entry) => {
@@ -3034,6 +3036,9 @@ function profileWith(
         if (entry.message !== undefined) record['message'] = entry.message;
         if (entry.color !== undefined) record['color'] = entry.color;
         if (entry.signature !== undefined) record['signature'] = entry.signature;
+        // What was expected, when the entry does not say: a failure nobody expected.
+        if (entry.type === 'Test') return testMarkerData(record);
+        if (entry.type === 'TestStatus') return statusLineData(entry.markerName ?? 'FAIL', record);
         return record;
     });
     return JSON.stringify({
@@ -3542,13 +3547,21 @@ test('try reads a failure message off the TestStatus markers, not the Test marke
                     start: 15,
                     end: 15,
                 },
-                // Outside the range, so it belongs to no execution here.
+                // After the execution ended: one of its lines too, and not the first.
                 {
                     type: 'TestStatus',
                     test: TEST_PATH,
-                    message: 'from some other execution',
+                    message: 'logged after the execution ended',
                     start: 90,
                     end: 90,
+                },
+                // Before the test first ran, so it belongs to no execution.
+                {
+                    type: 'TestStatus',
+                    test: TEST_PATH,
+                    message: 'logged before the test ran',
+                    start: 5,
+                    end: 5,
                 },
             ]),
         }),
@@ -3563,7 +3576,7 @@ test('try reads a failure message off the TestStatus markers, not the Test marke
     assert.deepEqual(
         all[0]!.messages,
         ['the real failure message'],
-        'the message on the TestStatus marker inside the range, and only that one'
+        'the first message logged once the execution had started, and only that one'
     );
     // The whole point: with a message there is something to compare, so the
     // failure can reach a verdict instead of being parked as uncomparable.
@@ -3619,8 +3632,8 @@ test('try prefers the TestStatus message over the Test marker’s own', async ()
 /**
  * The upper bound of the range. Two executions of the same test in one job —
  * the harness's rerun is exactly that — each have their own messages, and a
- * lookup that only checks `time >= start` takes the first one for both, so the
- * rerun reports the initial run's failure.
+ * lookup that only checks `time >= start` gives the first execution those of
+ * both, so the rerun reports none.
  */
 test('try does not take a later execution’s message for an earlier one', async () => {
     const streams = captureStreams();
@@ -3634,14 +3647,13 @@ test('try does not take a later execution’s message for an earlier one', async
             TASK1: profileWith([
                 // Two executions, each with its own message. Only the upper
                 // bound of the range keeps them apart: without it the first
-                // execution's lookup runs past its own end and finds the
-                // second's marker, so both report the first message and the
-                // second one is never seen.
+                // execution's lookup runs past the start of the second and
+                // finds its marker, so the second one's message is never seen.
                 // The first execution logs nothing while it runs.
                 { type: 'Test', test: TEST_PATH, status: 'FAIL', start: 10, end: 20 },
                 // Logged *between* the two executions — during teardown, and
-                // so inside neither test's range. Without the upper bound the
-                // first execution reaches forward and claims it.
+                // so inside neither test's range. It is a result of the
+                // execution that had ended, not of the one about to start.
                 {
                     type: 'TestStatus',
                     test: TEST_PATH,
@@ -3667,16 +3679,15 @@ test('try does not take a later execution’s message for an earlier one', async
         ...(result['newIntermittents'] as { messages: string[] }[]),
     ];
     assert.equal(all.length, 1);
-    // Only the message logged inside an execution's own range. A lookup
-    // unbounded at the top attributes the teardown line to the first
-    // execution, which is a message that test never produced.
-    assert.deepEqual(all[0]!.messages, ['the second execution failed here']);
+    // One message per execution, in order: the teardown line for the first,
+    // and for the second the one logged inside its own range.
+    assert.deepEqual(all[0]!.messages, ['logged between the two executions', 'the second execution failed here']);
 });
 
 /**
  * Only failing executions gather a message. A `PASS` that happens to overlap a
- * `TestStatus` marker — the harness logs plenty of them for tests that
- * recovered — must not acquire one, because a passing execution with a failure
+ * `TestStatus` marker — the harness logs one for every check that fails as
+ * expected — must not acquire one, because a passing execution with a failure
  * message is not a thing and it would pollute the messages the same-message
  * comparison runs on.
  */
@@ -3700,10 +3711,12 @@ test('try does not attach a failure message to a passing execution', async () =>
                     start: 15,
                     end: 15,
                 },
-                // Then passed on rerun, overlapping a leftover status marker.
+                // Then passed on rerun, overlapping a check known to fail.
                 { type: 'Test', test: TEST_PATH, status: 'PASS', start: 35, end: 45 },
                 {
                     type: 'TestStatus',
+                    markerName: 'KNOWN-FAIL',
+                    color: 'yellow',
                     test: TEST_PATH,
                     message: 'logged during the passing rerun',
                     start: 40,
@@ -3747,13 +3760,14 @@ test('parseTestMarkers attaches a message only to a failing execution', async ()
     const { parseTestMarkers } = await import('../cli/commands/try.ts');
     const profile = JSON.parse(
         profileWith([
-            // A pass, overlapping a status marker the harness logged for a
-            // check that failed and then recovered.
+            // A pass, overlapping an error the harness logged: the run keeps
+            // the line, so only the status decides.
             { type: 'Test', test: TEST_PATH, status: 'PASS', start: 10, end: 20 },
             {
                 type: 'TestStatus',
+                markerName: 'ERROR',
                 test: TEST_PATH,
-                message: 'a check that failed and then recovered',
+                message: 'an error logged during the pass',
                 start: 15,
                 end: 15,
             },
@@ -3773,6 +3787,7 @@ test('parseTestMarkers attaches a message only to a failing execution', async ()
     const pass = timings.find((timing) => timing.status === 'PASS');
     assert.ok(pass !== undefined, 'the passing execution is parsed');
     assert.equal(pass.message, null, 'a passing execution carries no failure message');
+    assert.deepEqual(pass.messages, ['an error logged during the pass']);
 
     const fail = timings.find((timing) => timing.status === 'FAIL');
     assert.ok(fail !== undefined);

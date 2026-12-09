@@ -31,14 +31,13 @@ export function stripManifestPrefix(id: string): string {
 }
 
 /**
- * Whether a stripped id looks like a test file the aggregates can name.
+ * Whether a path names a test file, by its extension.
  *
- * Excludes `.xml`/`.xht` mochitests, which exist in-tree but in no bucket file:
- * admitting a path central cannot match would turn a visible drop into a silent
- * "never failed".
+ * For what is not known to be a test: the id of a `Crash` marker, which can be a
+ * manifest, the text of a `Text` marker, a path typed by a reader.
  */
 export function isTestFilePath(path: string): boolean {
-    return /\.(js|html|xhtml)$/.test(path);
+    return /\.(js|html|xhtml|xml)$/.test(path);
 }
 
 /** The path the aggregates use, from a marker's test id, or `null`. */
@@ -48,6 +47,24 @@ export function normalizeTestPath(id: string | null | undefined): string | null 
     }
     const path = stripManifestPrefix(id);
     return isTestFilePath(path) ? path : null;
+}
+
+/** The path of a file, whatever its extension, with the variant of the test if any. */
+const TEST_FILE_PATH = /^[^?#]*\/[^/?#]+\.\w+(?:[?#].*)?$/;
+
+/**
+ * The path of the test a `Test` marker is a run of, or `null`.
+ *
+ * As mozilla-central's `testing/timings/profile-worker.js` decides: the id of a
+ * test is the path of a file. The name of a selftest function, a directory and
+ * the id of a pytest test (`a/test_x.py::test_y[z]`) are not.
+ */
+export function markerTestPath(id: string | null | undefined): string | null {
+    if (id === null || id === undefined || id === '') {
+        return null;
+    }
+    const path = stripManifestPrefix(id);
+    return TEST_FILE_PATH.test(path) ? path : null;
 }
 
 /** Why `normalizeTestPath` returned `null` for this id. */

@@ -47,6 +47,8 @@ import { normalizeMessage } from '../lib/model/failure-message.ts';
 import { normalizeTestPath } from '../lib/model/test-path.ts';
 import { type DroppedMarker, parseTestMarkers } from '../cli/commands/try.ts';
 import { extractTestTimings } from '../site/try-profile-worker.ts';
+import { RUN_STATUS_SCENARIOS, scenariosProfile } from './run-status-scenarios.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
 import { sampleProfile } from './task-fixture.ts';
 import {
     type FailingTest,
@@ -352,7 +354,7 @@ test('the page worker re-reads the synthesized profiles to the pinned push, row 
 
 test('the pinned push carries no execution-mode suffix, which the synthesis relies on', () => {
     // `synthProfile` emits no `parallel` Text marker. Both parsers append
-    // `-PARALLEL`/`-SEQUENTIAL` to a FAIL/TIMEOUT/CRASH/PASS **only when such a
+    // `-PARALLEL`/`-SEQUENTIAL` to a PASS, FAIL or TIMEOUT **only when such a
     // range exists**, so emitting one would rewrite every status in the push
     // and the comparison would be of statuses neither side's real data has.
     // Skipping it is only safe while the fixture has none, so that is asserted
@@ -995,7 +997,7 @@ function testMarkersProfile(markers: readonly Record<string, unknown>[]): unknow
                 markers: {
                     length: markers.length,
                     name: markers.map(() => 0),
-                    data: markers.map((marker) => ({ type: 'Test', ...marker })),
+                    data: markers.map((marker) => testMarkerData({ type: 'Test', ...marker })),
                     startTime: markers.map((_, index) => index * 10),
                     endTime: markers.map((_, index) => index * 10 + 5),
                 },
@@ -1019,7 +1021,7 @@ function messageProfile(message: string, on: 'Test' | 'TestStatus'): unknown {
                     length: 2,
                     name: [1, 0],
                     data: [
-                        { type: 'TestStatus', test: id, message },
+                        statusLineData('FAIL', { type: 'TestStatus', test: id, message }),
                         { type: 'Test', test: id, status: 'FAIL', color: 'orange' },
                     ],
                     startTime: [1, 0],
@@ -1037,22 +1039,33 @@ function messageProfile(message: string, on: 'Test' | 'TestStatus'): unknown {
  * filter, so getting them wrong emits a corrupted path rather than dropping it.
  */
 test('the worker and the CLI derive the same path from a marker id', () => {
-    // `null`: not a test path, so no row.
+    // `null`: not a path, so no row.
     const cases: [id: string, path: string | null][] = [
         // The prefix the rule is for, bare filename and full-path spellings.
         ['xpcshell-remote.toml:toolkit/x/test_a.js', 'toolkit/x/test_a.js'],
         ['mochitest.ini:dom/base/test/test_b.html', 'dom/base/test/test_b.html'],
-        ['browser/components/urlbar/tests/browser-tips/browser-nova.toml:browser/x/browser.toml', null],
+        ['browser/components/urlbar/tests/browser-tips/browser-nova.toml:browser/x/test_c.js', 'browser/x/test_c.js'],
         // The two shapes an unanchored rule corrupts.
         ['http://mochi.test:8888/tests/dom/test_x.html', 'http://mochi.test:8888/tests/dom/test_x.html'],
         ['C:/builds/foo/test_a.js', 'C:/builds/foo/test_a.js'],
         // The suffix, and both together.
         ['dom/base/test/test_c.html (finished)', 'dom/base/test/test_c.html'],
         ['xpcshell.toml:toolkit/x/test_d.js (finished)', 'toolkit/x/test_d.js'],
-        // Not test paths.
-        ['toolkit/components/extensions/test/xpcshell/xpcshell.toml', null],
+        // What ran is a test whatever its extension: the id of a run is the
+        // path of a file, which a manifest is too.
+        ['dom/base/test/test_e.xml', 'dom/base/test/test_e.xml'],
+        ['layout/reftests/bugs/1.svg', 'layout/reftests/bugs/1.svg'],
+        ['toolkit/components/extensions/test/xpcshell/xpcshell.toml', 'toolkit/components/extensions/test/xpcshell/xpcshell.toml'],
+        // The name of a selftest function, and no name at all.
         ['testAddTaskSkip', null],
+        ['xpcshell.toml:testAddTaskSkip', null],
         ['', null],
+        // A directory.
+        ['dom/base/test', null],
+        ['/css/css-sizing', null],
+        // A pytest test is not the file it is in, whatever its parameter looks like.
+        ['testing/mochitest/tests/python/test_mochitest_integration.py::test_output_pass[plain-selftest]', null],
+        ['testing/mochitest/tests/python/test_x.py::test_y[a/b.html]', null],
     ];
     for (const [id, path] of cases) {
         const profile = testMarkersProfile([{ test: id, status: 'PASS' }]);
@@ -1072,6 +1085,17 @@ test('the worker and the CLI derive the same path from a marker id', () => {
     const unnamed = testMarkersProfile([{ status: 'PASS' }]);
     assert.deepEqual(extractTestTimings(unnamed), []);
     assert.deepEqual(parseTestMarkers(unnamed, XPCSHELL_JOB), []);
+    // The id comes before the short name the harness writes beside it, which
+    // is read when there is no id.
+    for (const [marker, path] of [
+        [{ test: 'toolkit/x/test_a.js', name: 'test_a.js', status: 'PASS' }, 'toolkit/x/test_a.js'],
+        [{ test: '', name: 'toolkit/x/test_b.js', status: 'PASS' }, 'toolkit/x/test_b.js'],
+        [{ name: 'toolkit/x/test_c.js', status: 'PASS' }, 'toolkit/x/test_c.js'],
+    ] as const) {
+        const profile = testMarkersProfile([marker]);
+        assert.deepEqual(extractTestTimings(profile).map((row) => row.path), [path]);
+        assert.deepEqual(parseTestMarkers(profile, XPCSHELL_JOB).map((row) => row.path), [path]);
+    }
 });
 
 /**
@@ -1146,6 +1170,10 @@ test('the Text branch strips a manifest prefix and keeps a URL intact', () => {
     // A range marker: not a path, so no row.
     assert.deepEqual(pathsOf('parallel'), []);
     assert.deepEqual(pathsOf('selftests'), []);
+    // A plain text log names what ran: only a test file is a row.
+    assert.deepEqual(pathsOf('dom/base/test/test_e.xml'), ['dom/base/test/test_e.xml']);
+    assert.deepEqual(pathsOf('dom/base/test/mochitest.toml'), []);
+    assert.deepEqual(pathsOf('/css/css-sizing'), []);
     // The harness's note on a failed test, which names its path.
     assert.deepEqual(pathsOf('replaying full log for dom/base/test/test_e.html'), []);
 });
@@ -1264,7 +1292,8 @@ test('both sides turn an unexpected PASS into the same status', () => {
     const cases: Record<string, unknown>[] = [
         { status: 'PASS', expected: 'FAIL' },
         { status: 'PASS', expected: 'TIMEOUT' },
-        { status: 'PASS', expected: 'PASS' },
+        // A pass the metadata lists as a known intermittent result.
+        { status: 'PASS', expected: 'FAIL', color: 'yellow' },
         { status: 'PASS' },
         { status: 'FAIL', color: 'green' },
         { status: 'FAIL' },
@@ -1286,13 +1315,15 @@ test('both sides turn an unexpected PASS into the same status', () => {
 });
 
 test('both sides name the execution mode and the reruns the same way', () => {
-    // A parallel phase from 0 to 100, and the reruns from 200 to 300.
+    // A parallel phase from 5 to 100, and the reruns from 200 to 300.
     const runs: [id: string, data: Record<string, unknown>, start: number, end: number][] = [
+        // Started a few milliseconds before the parallel phase.
+        ['a/test_early.js', { status: 'PASS' }, 0, 10],
         ['a/test_pass.js', { status: 'PASS' }, 10, 20],
         ['a/test_fail.js', { status: 'FAIL', color: 'orange' }, 20, 30],
         ['a/test_timeout.js', { status: 'TIMEOUT' }, 30, 40],
         ['a/test_crash.js', { status: 'CRASH' }, 40, 50],
-        ['a/test_skip.js', { status: 'SKIP' }, 50, 50],
+        ['a/test_skip.js', { status: 'SKIP', message: 'skip-if: debug' }, 50, 50],
         ['a/test_known.js', { status: 'FAIL', color: 'green' }, 60, 70],
         ['a/test_fixed.js', { status: 'PASS', expected: 'FAIL' }, 70, 80],
         // Across the end of the parallel phase, then from the instant it ends.
@@ -1314,9 +1345,9 @@ test('both sides name the execution mode and the reruns the same way', () => {
                     data: [
                         { type: 'Text', text: 'parallel' },
                         { type: 'Text', text: 'retry' },
-                        ...runs.map(([id, data]) => ({ type: 'Test', test: id, ...data })),
+                        ...runs.map(([id, data]) => testMarkerData({ type: 'Test', test: id, ...data })),
                     ],
-                    startTime: [0, 200, ...runs.map(([, , start]) => start)],
+                    startTime: [5, 200, ...runs.map(([, , start]) => start)],
                     endTime: [100, 300, ...runs.map(([, , , end]) => end)],
                 },
             },
@@ -1339,10 +1370,12 @@ test('both sides name the execution mode and the reruns the same way', () => {
     assert.deepEqual(
         cli.map(([path, status, isRerun]) => [path, status, isRerun]),
         [
+            ['a/test_early.js', 'PASS-PARALLEL', false],
             ['a/test_pass.js', 'PASS-PARALLEL', false],
             ['a/test_fail.js', 'FAIL-PARALLEL', false],
             ['a/test_timeout.js', 'TIMEOUT-PARALLEL', false],
-            ['a/test_crash.js', 'CRASH-PARALLEL', false],
+            // A crash does not say which phase it was in.
+            ['a/test_crash.js', 'CRASH', false],
             ['a/test_skip.js', 'SKIP', false],
             ['a/test_known.js', 'EXPECTED-FAIL', false],
             ['a/test_fixed.js', 'UNEXPECTED-PASS', false],
@@ -1353,6 +1386,74 @@ test('both sides name the execution mode and the reruns the same way', () => {
         ]
     );
     assert.deepEqual(page, cli, 'the worker reads the same runs');
+});
+
+// --- one status rule, read by both sides -------------------------------------
+
+test('both sides read every run the same way: paths, statuses, messages and lines', () => {
+    const { profile, runs } = scenariosProfile();
+    const recorded = runs.filter((run) => run.status !== null);
+    assert.ok(recorded.length < runs.length, 'a run that is not recorded is among the scenarios');
+    assert.ok(runs.length > RUN_STATUS_SCENARIOS.length, 'and so is a test that ran more than once');
+
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'test-linux2404-64/opt-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.equal(cli.length, recorded.length, 'one row per recorded run, and no log line among them');
+    assert.equal(page.length, recorded.length);
+
+    recorded.forEach((run, index) => {
+        // A line that says nothing is a row on neither side.
+        const lines = (run.lines ?? []).filter((text) => text !== null);
+        const expected = {
+            path: run.path,
+            status: run.status,
+            message: run.message,
+            start: run.start,
+            duration: run.end - run.start,
+            isRerun: run.isRerun,
+            lines,
+        };
+        const fromPage = page[index]!;
+        const fromCli = cli[index]!;
+        assert.deepEqual(
+            {
+                path: fromPage.path,
+                status: fromPage.status,
+                message: fromPage.message ?? null,
+                start: fromPage.timestamp,
+                duration: fromPage.duration,
+                isRerun: fromPage.isRetry === true,
+                lines: fromPage.allMessages.map((entry) => entry.message),
+            },
+            expected,
+            `page: ${run.label}`
+        );
+        assert.deepEqual(
+            {
+                path: fromCli.path,
+                status: fromCli.status,
+                message: fromCli.message,
+                start: fromCli.start,
+                duration: fromCli.duration,
+                isRerun: fromCli.isRerun,
+                lines: fromCli.details.map((detail) => detail.message),
+            },
+            expected,
+            `CLI: ${run.label}`
+        );
+        // The CLI drops a repeated message; none repeats within a run here.
+        assert.deepEqual(fromCli.messages, lines, `messages: ${run.label}`);
+        assert.deepEqual(
+            fromPage.allMessages.map((entry) => entry.status),
+            fromCli.details.map((detail) => detail.status),
+            `line statuses: ${run.label}`
+        );
+    });
+    assert.deepEqual(
+        cli.filter((run) => /-(PARALLEL|SEQUENTIAL)$/.test(run.status)),
+        [],
+        'no parallel phase in the profile, so no status names one'
+    );
 });
 
 // --- the manifest prefix: one rule for both, and for all three markers ------
@@ -1384,7 +1485,7 @@ function prefixedCrashProfile(): unknown {
                         { type: 'Crash', test: id, signature: 'sig-claimed', minidump: null },
                         // Outside it: this is the one that became a synthetic entry.
                         { type: 'Crash', test: id, signature: 'sig-unclaimed', minidump: null },
-                        { type: 'Test', test: id, status: 'CRASH' },
+                        testMarkerData({ type: 'Test', test: id, status: 'CRASH' }),
                     ],
                     startTime: [10, 100, 10],
                     endTime: [10, 100, 20],

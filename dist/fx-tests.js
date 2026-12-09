@@ -530,7 +530,7 @@ function stripManifestPrefix(id) {
   return id.replace(MANIFEST_PREFIX, "").replace(/\s+\(finished\)$/, "").trim();
 }
 function isTestFilePath(path) {
-  return /\.(js|html|xhtml)$/.test(path);
+  return /\.(js|html|xhtml|xml)$/.test(path);
 }
 function normalizeTestPath(id) {
   if (id === null || id === void 0 || id === "") {
@@ -539,6 +539,14 @@ function normalizeTestPath(id) {
   const path = stripManifestPrefix(id);
   return isTestFilePath(path) ? path : null;
 }
+var TEST_FILE_PATH = /^[^?#]*\/[^/?#]+\.\w+(?:[?#].*)?$/;
+function markerTestPath(id) {
+  if (id === null || id === void 0 || id === "") {
+    return null;
+  }
+  const path = stripManifestPrefix(id);
+  return TEST_FILE_PATH.test(path) ? path : null;
+}
 function describeTestPathDrop(id) {
   return id === null || id === void 0 || id === "" ? "no-id" : "not-a-test-path";
 }
@@ -546,7 +554,7 @@ function describeTestPathDrop(id) {
 // lib/model/harness.ts
 function detectHarness(testPath) {
   const fileName = testPath.split("/").pop() ?? testPath;
-  if (fileName.endsWith(".html") || fileName.endsWith(".xhtml")) {
+  if (/\.(html|xhtml|xml)$/.test(fileName)) {
     return "mochitest";
   }
   if (fileName.startsWith("browser_") && fileName.endsWith(".js")) {
@@ -10721,6 +10729,148 @@ function normalizeMessage(message) {
   return message.replace(/\r\n/g, "\n").replace(/task_\d+/g, "task_id").replace(/\nRejection date: [^\n]+/g, "").replace(/Test ran for \d+s/g, "Test ran for Xs");
 }
 
+// lib/model/run-status.ts
+var STATUSES_WITH_MODE = ["TIMEOUT", "FAIL", "PASS"];
+var isPassStatus = (status) => status === "PASS" || status === "OK";
+var overlaps = (start, end, ranges) => ranges.some((range) => start < range.end && end > range.start);
+function markerTestId(data) {
+  return data.test || data.name || "";
+}
+function statusLineText(line) {
+  return line.message || line.subtest || null;
+}
+function indexRuns(thread) {
+  const markers = thread.markers ?? {};
+  const strings = thread.stringArray ?? [];
+  const data = markers.data ?? [];
+  const length = markers.length ?? data.length;
+  const startOf = (i) => markers.startTime?.[i] ?? 0;
+  const endOf = (i) => markers.endTime?.[i] ?? 0;
+  const testStringId = strings.indexOf("test");
+  const parallelRanges = [];
+  const retryRanges = [];
+  const runsByTest = /* @__PURE__ */ new Map();
+  const linesByTest = /* @__PURE__ */ new Map();
+  const push = (map, test, value) => {
+    const list = map.get(test);
+    if (list === void 0) {
+      map.set(test, [value]);
+    } else {
+      list.push(value);
+    }
+  };
+  for (let i = 0; i < length; i++) {
+    const marker = data[i];
+    if (!marker) {
+      continue;
+    }
+    if (marker.type === "Text") {
+      if (marker.text === "parallel") {
+        parallelRanges.push({ start: startOf(i), end: endOf(i) });
+      } else if (marker.text === "retry") {
+        retryRanges.push({ start: startOf(i), end: endOf(i) });
+      }
+    } else if (marker.type === "TestStatus" && marker.test) {
+      const name = strings[markers.name?.[i] ?? -1] ?? "";
+      const isKnownIntermittent = name.startsWith("KNOWN-INTERMITTENT-");
+      const isUnexpected = isKnownIntermittent ? name !== "KNOWN-INTERMITTENT-PASS" && marker.expected === "PASS" : marker.color === "orange";
+      if (isUnexpected || name === "ERROR") {
+        push(linesByTest, marker.test, {
+          marker: i,
+          time: startOf(i),
+          name,
+          subtest: marker.subtest || null,
+          message: normalizeMessage(marker.message) || null,
+          isUnexpected,
+          isPass: name === "UNEXPECTED-PASS",
+          isKnownIntermittent
+        });
+      }
+    } else if (marker.type === "Test" && markers.name?.[i] === testStringId) {
+      push(runsByTest, markerTestId(marker), { marker: i, start: startOf(i), end: endOf(i) });
+    }
+  }
+  for (const runs of runsByTest.values()) {
+    runs.sort((a, b) => a.start - b.start);
+  }
+  const linesByRun = /* @__PURE__ */ new Map();
+  for (const [test, lines] of linesByTest) {
+    const runs = runsByTest.get(test) ?? [];
+    for (const line of lines.sort((a, b) => a.time - b.time)) {
+      const run2 = runs.find((candidate) => line.time >= candidate.start && line.time <= candidate.end) ?? runs.filter((candidate) => candidate.end < line.time).at(-1);
+      if (run2 === void 0) {
+        continue;
+      }
+      const ofRun = linesByRun.get(run2.marker);
+      if (ofRun === void 0) {
+        linesByRun.set(run2.marker, [line]);
+      } else {
+        ofRun.push(line);
+      }
+    }
+  }
+  return { markers, parallelRanges, retryRanges, runsByTest, linesByRun };
+}
+function statusOf(data, unexpected, isRetried) {
+  const { status, expected } = data;
+  if (!status) {
+    return "UNKNOWN";
+  }
+  if (status === "SKIP") {
+    return status;
+  }
+  const isKnownIntermittent = data.known_intermittent !== void 0 || data.color === "yellow" && status !== "TIMEOUT";
+  const hasFailure = unexpected.some((line) => !line.isPass);
+  const hasCountedFailure = (data.unexpected_subtests ?? 0) > unexpected.filter((line) => !line.isKnownIntermittent).length;
+  if (!isPassStatus(status)) {
+    const isUnexpected = expected === void 0 ? isRetried : isPassStatus(expected) || !isKnownIntermittent;
+    if (isUnexpected) {
+      return status === "TIMEOUT" || status === "CRASH" ? status : "FAIL";
+    }
+    if (hasFailure || hasCountedFailure || data.color === "orange" && unexpected.length === 0) {
+      return "FAIL";
+    }
+    return unexpected.length > 0 ? "UNEXPECTED-PASS" : "EXPECTED-FAIL";
+  }
+  if (hasFailure || hasCountedFailure) {
+    return "FAIL";
+  }
+  return unexpected.length > 0 || expected !== void 0 && !isKnownIntermittent ? "UNEXPECTED-PASS" : "PASS";
+}
+function runOutcome(index, marker) {
+  const { markers } = index;
+  const data = markers.data?.[marker] ?? {};
+  const start = markers.startTime?.[marker] ?? 0;
+  const end = markers.endTime?.[marker] ?? 0;
+  const lines = index.linesByRun.get(marker) ?? [];
+  const isRetried = !!data.status && !isPassStatus(data.status) && data.status !== "SKIP" && data.expected === void 0 && (index.runsByTest.get(markerTestId(data)) ?? []).some(
+    (run2) => run2.start > start && overlaps(run2.start, run2.end, index.retryRanges)
+  );
+  let status = statusOf(
+    data,
+    lines.filter((line) => line.isUnexpected),
+    isRetried
+  );
+  let message = normalizeMessage(data.message) || null;
+  if (status === "SKIP" && message === null) {
+    return null;
+  }
+  const failure = lines.find((line) => !line.isPass);
+  if (failure !== void 0 && (status === "FAIL" || status === "TIMEOUT")) {
+    message = statusLineText(failure) ?? message;
+  }
+  if (STATUSES_WITH_MODE.includes(status) && index.parallelRanges.length > 0) {
+    status += overlaps(start, end, index.parallelRanges) ? "-PARALLEL" : "-SEQUENTIAL";
+  }
+  return {
+    status,
+    message,
+    lines: [...lines.filter((line) => !line.isPass), ...lines.filter((line) => line.isPass)],
+    isRetried,
+    isRerun: overlaps(start, end, index.retryRanges)
+  };
+}
+
 // lib/model/test-markers.ts
 function isStreamedProfile(bytes2) {
   const head = new TextDecoder().decode(bytes2.subarray(0, 64 * 1024));
@@ -10775,19 +10925,6 @@ function parseTestMarkers(profile, job, dropped = []) {
   const length = markers.length ?? markers.data.length;
   const startTime = markers.startTime ?? [];
   const endTime = markers.endTime ?? [];
-  const rangesOf = (text) => {
-    const ranges = [];
-    for (let i = 0; i < length; i++) {
-      const data = markers.data[i];
-      if (data?.type === "Text" && data.text === text) {
-        ranges.push({ start: startTime[i] ?? 0, end: endTime[i] ?? 0 });
-      }
-    }
-    return ranges;
-  };
-  const parallelRanges = rangesOf("parallel");
-  const retryRanges = rangesOf("retry");
-  const overlaps = (start, end, ranges) => ranges.some((range) => start < range.end && end > range.start);
   const crashMarkers = [];
   for (let i = 0; i < length; i++) {
     const data = markers.data[i];
@@ -10803,38 +10940,7 @@ function parseTestMarkers(profile, job, dropped = []) {
       consumed: false
     });
   }
-  const failStringId = stringArray.indexOf("FAIL");
-  const errorStringId = stringArray.indexOf("ERROR");
-  const testStatusMarkers = [];
-  for (let i = 0; i < length; i++) {
-    const nameId = markers.name[i];
-    if (nameId !== failStringId && nameId !== errorStringId) {
-      continue;
-    }
-    const data = markers.data[i];
-    if (data?.type !== "TestStatus" || data.test === void 0) {
-      continue;
-    }
-    const message = normalizeMessage(data.message ?? null);
-    if (message === null) {
-      continue;
-    }
-    testStatusMarkers.push({
-      test: data.test,
-      time: startTime[i] ?? 0,
-      message,
-      statusName: stringArray[nameId] ?? "FAIL",
-      stack: resolveStack(markers.stack?.[i], thread)
-    });
-  }
-  testStatusMarkers.sort((a, b) => a.time - b.time);
-  const markersInRange = (test, start, end) => testStatusMarkers.filter(
-    (marker) => marker.test === test && marker.time >= start && marker.time <= end
-  );
-  const messagesInRange = (test, start, end) => markersInRange(test, start, end).map((marker) => ({
-    message: marker.message,
-    status: marker.statusName
-  }));
+  const runs = indexRuns(thread);
   const testStringId = stringArray.indexOf("test");
   const timings = [];
   for (let i = 0; i < length; i++) {
@@ -10845,8 +10951,8 @@ function parseTestMarkers(profile, job, dropped = []) {
     if (data?.type !== "Test") {
       continue;
     }
-    const fullTestId = data.test ?? data.name ?? "";
-    const path = normalizeTestPath(fullTestId);
+    const fullTestId = markerTestId(data);
+    const path = markerTestPath(fullTestId);
     if (path === null) {
       const status2 = data.status ?? "";
       if (DROP_WORTH_REPORTING.has(status2)) {
@@ -10860,30 +10966,29 @@ function parseTestMarkers(profile, job, dropped = []) {
       }
       continue;
     }
+    const outcome = runOutcome(runs, i);
+    if (outcome === null) {
+      continue;
+    }
     const start = startTime[i] ?? 0;
     const end = endTime[i] ?? 0;
-    let status = data.status ?? "UNKNOWN";
-    if (status === "FAIL" && data.color === "green") {
-      status = "EXPECTED-FAIL";
-    } else if (status === "PASS" && data.expected !== void 0 && data.expected !== "PASS") {
-      status = "UNEXPECTED-PASS";
-    } else if (["TIMEOUT", "FAIL", "CRASH", "PASS"].includes(status) && parallelRanges.length > 0) {
-      status += overlaps(start, end, parallelRanges) ? "-PARALLEL" : "-SEQUENTIAL";
+    const { status } = outcome;
+    let { message } = outcome;
+    const lines = [];
+    for (const line of outcome.lines) {
+      const text = statusLineText(line);
+      if (text !== null) {
+        lines.push({
+          message: text,
+          status: line.name,
+          stack: resolveStack(markers.stack?.[line.marker], thread)
+        });
+      }
     }
-    let message = normalizeMessage(data.message ?? null);
+    const partitioned = partitionMarkerMessages(lines);
+    const details = lines.filter((line) => uploadedProfileName(line.message) === null);
     let minidump = null;
-    let details = [];
-    let partitioned = { messages: [], profileFilenames: [] };
-    if (status.startsWith("FAIL") || status.startsWith("TIMEOUT") || status === "ERROR") {
-      partitioned = partitionMarkerMessages(messagesInRange(fullTestId, start, end));
-      message = partitioned.messages[0] ?? message;
-      details = markersInRange(fullTestId, start, end).filter((marker) => uploadedProfileName(marker.message) === null).map((marker) => ({
-        message: marker.message,
-        status: marker.statusName,
-        stack: marker.stack
-      }));
-    }
-    if (status.startsWith("CRASH")) {
+    if (status === "CRASH") {
       const matching = crashMarkers.find(
         (crash) => !crash.consumed && crash.testPath === fullTestId && crash.start >= start && crash.start <= end
       );
@@ -10902,7 +11007,7 @@ function parseTestMarkers(profile, job, dropped = []) {
       jobName: job.jobName,
       taskId: job.taskId,
       retryId: job.retryId,
-      isRerun: retryRanges.length > 0 && overlaps(start, end, retryRanges),
+      isRerun: outcome.isRerun,
       start,
       duration: end - start,
       minidump,
@@ -13184,7 +13289,7 @@ var REJECTED_GLOBALS = Object.fromEntries(
 var PLANNED_COMMANDS = {};
 function version() {
   if (true) {
-    return "2026.12.09 08:00 UTC";
+    return "2026.12.09 08:11 UTC";
   }
   try {
     const root = dirname(dirname(fileURLToPath(import.meta.url)));

@@ -16,7 +16,7 @@
  *
  * | filename | harness |
  * | --- | --- |
- * | `*.html`, `*.xhtml` | mochitest |
+ * | `*.html`, `*.xhtml`, `*.xml` | mochitest |
  * | `browser_*.js` | mochitest |
  * | everything else | xpcshell |
  *
@@ -46,7 +46,7 @@ export type Harness = 'xpcshell' | 'mochitest';
  */
 export function detectHarness(testPath: string): Harness {
     const fileName = testPath.split('/').pop() ?? testPath;
-    if (fileName.endsWith('.html') || fileName.endsWith('.xhtml')) {
+    if (/\.(html|xhtml|xml)$/.test(fileName)) {
         return 'mochitest';
     }
     if (fileName.startsWith('browser_') && fileName.endsWith('.js')) {

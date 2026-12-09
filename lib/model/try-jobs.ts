@@ -148,12 +148,11 @@ export function isTestJob(jobName: string): boolean {
  * `fail-if` that *passed* means the annotation is now wrong, which is a thing
  * the push broke and a thing someone has to go and fix — so it ranks alongside
  * the failures. Note the asymmetry with `EXPECTED-FAIL`, which the profile
- * parser produces for a `FAIL` marker coloured green and which is **not** here:
+ * parser gives a failure that was expected and which is **not** here:
  * an annotation that fired as intended is not news.
  *
- * `ERROR` is here too. The parser emits it for a `Test` marker whose status is
- * literally `ERROR`, which mochitest uses for a harness-level problem inside a
- * test's range.
+ * `ERROR` is here too, though the parser gives none: a run that ends `ERROR`
+ * when that was not expected reads `FAIL`.
  *
  * Deliberately *not* `classifyStatus`'s `isFail`. `lib/model/status.ts` answers
  * "did this run reach a failing verdict" for the published aggregates, where
@@ -173,8 +172,8 @@ export const FAILURE_STATUSES: ReadonlySet<string> = new Set([
 /**
  * The status with any `-PARALLEL`/`-SEQUENTIAL` phase suffix removed.
  *
- * The profile parser appends the suffix for the four statuses it can place in
- * the parallel range (`old/try.html:979`), so `FAIL-PARALLEL` and `FAIL` are the
+ * The profile parser appends the suffix to a `PASS`, a `FAIL` and a `TIMEOUT`
+ * of a job that has a parallel phase, so `FAIL-PARALLEL` and `FAIL` are the
  * same verdict in a different phase. Everything that asks *what happened*
  * strips it; only the detail rows keep it.
  */

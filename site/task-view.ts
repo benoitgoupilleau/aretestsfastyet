@@ -20,7 +20,7 @@ import {
 } from '../lib/links.ts';
 import type { DroppedMarker, TestTiming } from '../lib/model/test-markers.ts';
 import { stripChunkSuffix } from '../lib/model/job-name.ts';
-import { normalizeTestPath } from '../lib/model/test-path.ts';
+import { markerTestPath } from '../lib/model/test-path.ts';
 import { baseStatus, isFailureStatus } from '../lib/model/try-jobs.ts';
 import { type TaskDefinition, type TaskFailure, type TaskJson, isRetryRescue } from '../lib/query/task-summary.ts';
 import type { FlakinessRequest } from './try-view.ts';
@@ -716,7 +716,7 @@ export function manifestsFromSummary(text: string): Map<string, string> {
         } catch {
             continue;
         }
-        const path = normalizeTestPath(entry.test);
+        const path = markerTestPath(entry.test);
         if (entry.action === 'test_start' && path !== null && entry.group) {
             manifests.set(path, entry.group);
         }

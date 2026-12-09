@@ -140,6 +140,7 @@ test('detectHarness follows every branch of the shared rule', () => {
     // xpcshell runs only `.js`: markup is mochitest whatever the prefix.
     assert.equal(detectHarness('some/dir/browser_foo.html'), 'mochitest');
     assert.equal(detectHarness('toolkit/content/tests/chrome/test_menupopup_scroll_amount.xhtml'), 'mochitest');
+    assert.equal(detectHarness('dom/base/test/test_treewalker_nextsibling.xml'), 'mochitest');
     assert.equal(detectHarness('no_prefix_at_all.js'), 'xpcshell');
     // No slash at all: `split('/').pop()` gives the whole string.
     assert.equal(detectHarness('browser_x.js'), 'mochitest');

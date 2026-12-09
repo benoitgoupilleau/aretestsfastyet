@@ -103,9 +103,9 @@ export interface Timing {
     /** `FAIL`, `TIMEOUT-PARALLEL`, `CRASH`, `UNEXPECTED-PASS`, `PASS`, … */
     status: string;
     timestamp: number;
-    /** Every `TestStatus` message inside this test's marker range. */
+    /** What the status lines of the run say, failures first. */
     allMessages: TimingMessage[];
-    /** The first of `allMessages`, or the `Test` marker's own message. */
+    /** For a failure what failed first, otherwise the `Test` marker's own message. */
     message?: string | undefined;
     crashSignature?: string | undefined;
     minidump?: string | undefined;
@@ -130,7 +130,7 @@ export interface Timing {
     passedOnRetry?: boolean | undefined;
 }
 
-/** One logged failure line inside a test's marker range. */
+/** One status line of a run: its message, or the subtest it is the result of. */
 export interface TimingMessage {
     message: string;
     status?: string | undefined;

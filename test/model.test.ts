@@ -31,6 +31,10 @@ import {
     passRateNumerator,
     splitExecutionMode,
 } from '../lib/model/status.ts';
+import { markerTestPath, normalizeTestPath } from '../lib/model/test-path.ts';
+import { indexRuns, runOutcome, statusLineText } from '../lib/model/run-status.ts';
+import type { ProfileThread } from '../lib/model/test-markers.ts';
+import { RUN_STATUS_SCENARIOS, scenariosProfile } from './run-status-scenarios.ts';
 import {
     countRerunsByTask,
     executionModeOf,
@@ -742,4 +746,165 @@ test('the two formatters disagree on purpose, and the disagreement is the reason
 
     assert.equal(formatDurationMs(86_400_000), '1d');
     assert.equal(formatDurationPadded(86_400_000), '24h 00m');
+});
+
+test('the id of a run is the path of a file whatever its extension, where an id of unknown kind needs the extension of a test', () => {
+    const cases: [id: string, asRun: string | null, asUnknown: string | null][] = [
+        ['xpcshell.toml:netwerk/test/unit/test_a.js', 'netwerk/test/unit/test_a.js', 'netwerk/test/unit/test_a.js'],
+        ['dom/base/test/test_a.xml', 'dom/base/test/test_a.xml', 'dom/base/test/test_a.xml'],
+        ['layout/reftests/a.svg', 'layout/reftests/a.svg', null],
+        // A manifest is a file too, as the generator reads the id of a run.
+        ['browser/base/content/test/browser.toml', 'browser/base/content/test/browser.toml', null],
+        // The name of a selftest function.
+        ['testAddTaskSkip', null, null],
+        ['xpcshell.toml:testAddTaskSkip', null, null],
+        ['test_a.js', null, 'test_a.js'],
+        ['', null, null],
+        // A directory.
+        ['dom/base/test', null, null],
+        ['/css/css-sizing', null, null],
+        // A pytest test is not the file it is in, whatever its parameter looks like.
+        ['testing/mochitest/tests/python/test_mochitest_integration.py::test_output_pass[plain-selftest]', null, null],
+        ['testing/mochitest/tests/python/test_x.py::test_y[a/b.html]', null, null],
+    ];
+    for (const [id, asRun, asUnknown] of cases) {
+        assert.equal(markerTestPath(id), asRun, id);
+        assert.equal(normalizeTestPath(id), asUnknown, id);
+    }
+    assert.equal(markerTestPath(undefined), null);
+    assert.equal(markerTestPath(null), null);
+});
+
+/** The first thread of a profile of `TestStatus` and `Test` markers, in that order. */
+function statusLinesThread(
+    lines: { name: string; at: number; data: Record<string, unknown> }[],
+    tests: { start: number; end: number; data: Record<string, unknown> }[]
+): ProfileThread {
+    const stringArray = ['test', ...new Set(lines.map((line) => line.name))];
+    return {
+        stringArray,
+        markers: {
+            length: lines.length + tests.length,
+            name: [...lines.map((line) => stringArray.indexOf(line.name)), ...tests.map(() => 0)],
+            data: [
+                ...lines.map((line) => ({ type: 'TestStatus', test: 'a/test_x.js', ...line.data })),
+                ...tests.map((run) => ({ type: 'Test', test: 'a/test_x.js', ...run.data })),
+            ],
+            startTime: [...lines.map((line) => line.at), ...tests.map((run) => run.start)],
+            endTime: [...lines.map((line) => line.at), ...tests.map((run) => run.end)],
+        },
+    };
+}
+
+test('a run gets the status the generator gives it, scenario by scenario', () => {
+    const { profile, runs } = scenariosProfile();
+    const index = indexRuns((profile as { threads: ProfileThread[] }).threads[0]!);
+    assert.ok(runs.length > RUN_STATUS_SCENARIOS.length, 'some scenarios have more than one run');
+    for (const run of runs) {
+        const outcome = runOutcome(index, run.marker);
+        if (run.status === null) {
+            assert.equal(outcome, null, run.label);
+            continue;
+        }
+        assert.deepEqual(
+            outcome === null
+                ? null
+                : {
+                      status: outcome.status,
+                      message: outcome.message,
+                      lines: outcome.lines.map(statusLineText),
+                      isRetried: outcome.isRetried,
+                      isRerun: outcome.isRerun,
+                  },
+            {
+                status: run.status,
+                message: run.message,
+                lines: run.lines,
+                isRetried: run.isRetried,
+                isRerun: run.isRerun,
+            },
+            run.label
+        );
+    }
+});
+
+test('a status line counts by its name or its colour, never by its status alone', () => {
+    // Each line in a run of its own, which passed: what the run becomes says how the line counted.
+    const lineCounts = (name: string, data: Record<string, unknown>): string | null => {
+        const thread = statusLinesThread(
+            [{ name, at: 5, data: { subtest: 's', ...data } }],
+            [{ start: 0, end: 9, data: { status: 'OK' } }]
+        );
+        const outcome = runOutcome(indexRuns(thread), 1)!;
+        return outcome.lines.length === 0 ? null : outcome.status;
+    };
+    assert.equal(lineCounts('PASS', { color: 'green' }), null);
+    assert.equal(lineCounts('KNOWN-FAIL', { color: 'yellow' }), null);
+    assert.equal(lineCounts('KNOWN-NOTRUN', { color: 'yellow' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow' }), null);
+    // A known intermittent failure is yellow too, and is a failure when a pass is expected.
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-FAIL', { color: 'yellow', expected: 'PASS' }), 'FAIL');
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-TIMEOUT', { color: 'yellow', expected: 'PASS' }), 'FAIL');
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-NOTRUN', { color: 'yellow', expected: 'TIMEOUT' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow', expected: 'FAIL' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow', expected: 'PASS' }), null);
+    // Older markers do not say what was expected.
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-FAIL', { color: 'yellow' }), null);
+    // Anything else unexpected is orange.
+    assert.equal(lineCounts('FAIL', { color: 'orange' }), 'FAIL');
+    assert.equal(lineCounts('NOTRUN', { color: 'orange' }), 'FAIL');
+    assert.equal(lineCounts('UNEXPECTED-PASS', { color: 'orange' }), 'UNEXPECTED-PASS');
+    assert.equal(lineCounts('FAIL', {}), null);
+    // `ERROR` is red whether expected or not: it is kept for its message and decides nothing.
+    assert.equal(lineCounts('ERROR', { color: 'red' }), 'PASS');
+    assert.equal(lineCounts('INFO', { color: 'red' }), null);
+});
+
+test('a status line says its message, or the subtest it is the result of', () => {
+    const thread = statusLinesThread(
+        [
+            { name: 'FAIL', at: 1, data: { color: 'orange', subtest: 'a subtest', message: 'assert_true\r\nat task_12' } },
+            { name: 'NOTRUN', at: 2, data: { color: 'orange', subtest: 'a subtest' } },
+            { name: 'FAIL', at: 3, data: { color: 'orange' } },
+        ],
+        [{ start: 0, end: 9, data: { status: 'OK', color: 'orange', unexpected_subtests: 3 } }]
+    );
+    const outcome = runOutcome(indexRuns(thread), 3)!;
+    // Normalized as every message is. The line that says nothing is still a failure.
+    assert.deepEqual(outcome.lines.map(statusLineText), ['assert_true\nat task_id', 'a subtest', null]);
+    assert.equal(outcome.status, 'FAIL');
+    assert.equal(outcome.message, 'assert_true\nat task_id');
+});
+
+test('a status line belongs to one run: the first, by start time, that was under way, else the last that had ended', () => {
+    const line = (at: number, message: string): { name: string; at: number; data: Record<string, unknown> } => ({
+        name: 'FAIL',
+        at,
+        data: { color: 'orange', message },
+    });
+    // Neither the runs nor the lines are in time order in the marker table, and
+    // two of the runs share an instant.
+    const thread = statusLinesThread(
+        [
+            line(25, 'in the last run'),
+            line(10, 'on the boundary'),
+            line(17, 'later in the second run'),
+            line(15, 'in the second run'),
+            line(40, 'after the last run'),
+            line(21, 'after the second run'),
+            line(-1, 'before the first run'),
+        ],
+        [
+            { start: 22, end: 30, data: { status: 'PASS' } },
+            { start: 10, end: 20, data: { status: 'PASS' } },
+            { start: 0, end: 10, data: { status: 'PASS' } },
+        ]
+    );
+    const index = indexRuns(thread);
+    const linesOf = (marker: number): (string | null)[] => runOutcome(index, marker)!.lines.map(statusLineText);
+    // The line before the first run is in none of them.
+    assert.deepEqual(linesOf(9), ['on the boundary']);
+    assert.deepEqual(linesOf(8), ['in the second run', 'later in the second run', 'after the second run']);
+    assert.equal(runOutcome(index, 8)!.message, 'in the second run');
+    assert.deepEqual(linesOf(7), ['in the last run', 'after the last run']);
 });

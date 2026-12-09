@@ -125,7 +125,7 @@ on the requested config and keeps runs on every other one.
 ### Harness detection is by filename
 
 `--harness` is inferred with `detectHarness()` (`lib/model/harness.ts`), shared
-with the dashboards. Its rules: `.html`, `.xhtml` and `browser_*.js` are mochitest,
+with the dashboards. Its rules: `.html`, `.xhtml`, `.xml` and `browser_*.js` are mochitest,
 everything else is xpcshell. Measured over every bucket file on 2026-11-15, that is
 right for every test in the aggregates, so a test file is looked up in one
 harness's data only.
@@ -833,12 +833,15 @@ on: a test that already fails on central 8% of the time, but with a *different*
 message than the one in your push, is not pre-existing in any useful sense.
 Sections report same-message rates alongside overall rates.
 
-A push failure's message comes from the `TestStatus` markers logged inside the
-test's execution, not from the `Test` marker, which carries no `message` field
-at all for a plain assertion failure (`old/try.html:936`). Reading only the latter
-leaves most `FAIL`s message-less, and a failure with no message cannot be
-compared against central at all — the output says so rather than printing a
-`0.0%` that reads as "a different failure".
+A `FAIL`'s or a `TIMEOUT`'s message comes from the `TestStatus` markers logged
+for the test's execution, during it or after it: the message of the first
+result that failed, or its name when it has none. The `Test` marker's own
+message is read only when there is neither, since that marker carries no
+`message` field at all for a plain assertion failure (`old/try.html:936`).
+Reading only the latter leaves most `FAIL`s message-less, and a failure with no
+message cannot be compared against central at all — the output says so rather
+than printing a `0.0%` that reads as "a different failure". A `CRASH` keeps the
+`Test` marker's message, else the signature of the crash it claims.
 
 **Jobs killed for running too long are reported as such.** A job that exceeds
 its `maxRunTime` is killed before the profiler writes its profile, so what its

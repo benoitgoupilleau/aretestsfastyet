@@ -8,9 +8,9 @@
  * `allMessages` of a row, and a row for a crash recorded against a manifest.
  */
 
-import { normalizeMessage } from '../lib/model/failure-message.ts';
+import { indexRuns, markerTestId, runOutcome, statusLineText } from '../lib/model/run-status.ts';
 import { type ProfileThread, resolveStack } from '../lib/model/test-markers.ts';
-import { normalizeTestPath, stripManifestPrefix } from '../lib/model/test-path.ts';
+import { markerTestPath, normalizeTestPath, stripManifestPrefix } from '../lib/model/test-path.ts';
 import type { Timing, TimingMessage } from './try-view.ts';
 
 /** What the main thread posts in. */
@@ -39,13 +39,6 @@ interface Profile {
     threads?: ProfileThread[];
 }
 
-type MarkerTable = NonNullable<ProfileThread['markers']>;
-
-interface TimeRange {
-    start: number;
-    end: number;
-}
-
 interface CrashMarker {
     testPath: string;
     startTime: number;
@@ -53,35 +46,6 @@ interface CrashMarker {
     minidump: string | null;
     /** A `CRASH` test run has claimed it. */
     consumed: boolean;
-}
-
-/** A `TestStatus` marker named `FAIL` or `ERROR`. */
-interface StatusLine {
-    test: string;
-    time: number;
-    message: string | null;
-    statusName: string;
-    stack: string | null;
-}
-
-function extractTextRanges(markers: MarkerTable, text: string): TimeRange[] {
-    const ranges: TimeRange[] = [];
-    for (let i = 0; i < markers.length!; i++) {
-        const data = markers.data![i];
-        if (data?.type === 'Text' && data.text === text) {
-            ranges.push({ start: markers.startTime![i]!, end: markers.endTime![i]! });
-        }
-    }
-    return ranges;
-}
-
-function isInRange(testStart: number, testEnd: number, ranges: readonly TimeRange[]): boolean {
-    for (const range of ranges) {
-        if (testStart < range.end && testEnd > range.start) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /** The rows of one profile. Exported for the tests; touches no worker global. */
@@ -101,10 +65,6 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
     const startOf = (i: number): number => markers.startTime![i]!;
     const endOf = (i: number): number => markers.endTime![i]!;
 
-    const parallelRanges = extractTextRanges(markers, 'parallel');
-    // The harness wraps reruns of initially-failing tests in a "retry" marker.
-    const retryRanges = extractTextRanges(markers, 'retry');
-
     const crashMarkers: CrashMarker[] = [];
     for (let i = 0; i < length; i++) {
         const data = markerData[i];
@@ -119,29 +79,7 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
         }
     }
 
-    const failStringId = stringArray.indexOf('FAIL');
-    const errorStringId = stringArray.indexOf('ERROR');
-    const testStatusMarkers: StatusLine[] = [];
-    for (let i = 0; i < length; i++) {
-        const nameId = markerName[i];
-        if (nameId !== failStringId && nameId !== errorStringId) {
-            continue;
-        }
-        const data = markerData[i];
-        if (!data || data.type !== 'TestStatus' || !data.test) {
-            continue;
-        }
-        const stack = markers.stack ? resolveStack(markers.stack[i], thread) : null;
-        testStatusMarkers.push({
-            test: data.test,
-            time: startOf(i),
-            message: normalizeMessage(data.message),
-            statusName: stringArray[nameId]!,
-            stack,
-        });
-    }
-    testStatusMarkers.sort((a, b) => a.test.localeCompare(b.test) || a.time - b.time);
-
+    const runs = indexRuns(thread);
     const testStringId = stringArray.indexOf('test');
     const timings: ProfileTiming[] = [];
 
@@ -154,56 +92,42 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
             continue;
         }
 
-        let testPath: string | undefined;
+        let path: string | null;
         // As the `TestStatus` and `Crash` markers name the test.
         let fullTestId = '';
         let status = 'UNKNOWN';
         let message: string | null = null;
+        let isRetry = false;
         const allMessages: TimingMessage[] = [];
 
         if (data.type === 'Test') {
-            fullTestId = data.test || data.name || '';
-            testPath = fullTestId;
-            status = data.status || 'UNKNOWN';
-            message = normalizeMessage(data.message);
-
-            if (status === 'FAIL' && data.color === 'green') {
-                status = 'EXPECTED-FAIL';
-            } else if (status === 'PASS' && data.expected && data.expected !== 'PASS') {
-                status = 'UNEXPECTED-PASS';
-            } else if (['TIMEOUT', 'FAIL', 'CRASH', 'PASS'].includes(status) && parallelRanges.length) {
-                status += isInRange(startOf(i), endOf(i), parallelRanges) ? '-PARALLEL' : '-SEQUENTIAL';
-            }
-
-            if (status.startsWith('FAIL') || status.startsWith('TIMEOUT') || status === 'ERROR') {
-                const testStartTime = startOf(i);
-                const testEndTime = endOf(i);
-                for (const line of testStatusMarkers) {
-                    const isInside =
-                        line.test === fullTestId && line.time >= testStartTime && line.time <= testEndTime;
-                    if (isInside && line.message) {
-                        const entry: TimingMessage = { message: line.message, status: line.statusName };
-                        if (line.stack) {
-                            entry.stack = line.stack;
-                        }
-                        allMessages.push(entry);
-                    }
-                }
-                if (allMessages.length > 0) {
-                    message = allMessages[0]!.message;
-                }
-            }
-        } else if (data.type === 'Text') {
-            testPath = data.text;
-            if (testPath?.startsWith('replaying full log for ')) {
+            fullTestId = markerTestId(data);
+            path = markerTestPath(fullTestId);
+            const outcome = path === null ? null : runOutcome(runs, i);
+            if (outcome === null) {
                 continue;
             }
+            ({ status, message, isRerun: isRetry } = outcome);
+            for (const line of outcome.lines) {
+                const text = statusLineText(line);
+                if (text === null) {
+                    continue;
+                }
+                const entry: TimingMessage = { message: text, status: line.name };
+                const stack = markers.stack ? resolveStack(markers.stack[line.marker], thread) : null;
+                if (stack) {
+                    entry.stack = stack;
+                }
+                allMessages.push(entry);
+            }
+        } else if (data.type === 'Text') {
+            if (data.text?.startsWith('replaying full log for ')) {
+                continue;
+            }
+            path = normalizeTestPath(data.text);
         } else {
             continue;
         }
-
-        // One derivation for both kinds of marker.
-        const path = normalizeTestPath(testPath);
         if (path === null) {
             continue;
         }
@@ -215,14 +139,14 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
             timestamp: profile.meta.startTime + startOf(i),
             allMessages,
         };
-        if (retryRanges.length && isInRange(startOf(i), endOf(i), retryRanges)) {
+        if (isRetry) {
             timing.isRetry = true;
         }
         if (message) {
             timing.message = message;
         }
 
-        if (status.startsWith('CRASH')) {
+        if (status === 'CRASH') {
             const matchingCrash = crashMarkers.find(
                 (crash) =>
                     crash.testPath === fullTestId &&
