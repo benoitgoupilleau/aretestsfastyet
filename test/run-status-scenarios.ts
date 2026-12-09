@@ -48,9 +48,9 @@ export interface RunCase {
 /** One test: its first run, from 0 to 9, and what was logged about it. */
 export interface RunStatusScenario extends RunCase {
     label: string;
-    /** The test as its markers name it, and its path. */
-    id: string;
-    path: string;
+    /** The test as its markers name it, and its path. A wpt URL when absent. */
+    id?: string;
+    path?: string;
     logged: StatusLineCase[];
     /** The runs after the first. */
     later?: (RunCase & { start: number; end: number })[];
@@ -58,9 +58,263 @@ export interface RunStatusScenario extends RunCase {
     retry?: [start: number, end: number];
 }
 
+const FAIL: StatusLineCase = { name: 'FAIL', color: 'orange', subtest: 's1', message: 'assert_true' };
+const UNEXPECTED_PASS: StatusLineCase = { name: 'UNEXPECTED-PASS', color: 'orange', subtest: 's2' };
+
 const WILL_RETRY = 'Test failed or timed out, will retry';
 
 export const RUN_STATUS_SCENARIOS: RunStatusScenario[] = [
+    // The test did what its metadata says.
+    { label: 'OK, nothing unexpected', test: { status: 'OK', color: 'green' }, logged: [], status: 'PASS', message: null },
+    { label: 'a reftest PASS', test: { status: 'PASS', color: 'green' }, logged: [], status: 'PASS', message: null },
+    { label: 'an expected ERROR', test: { status: 'ERROR', color: 'red' }, logged: [], status: 'EXPECTED-FAIL', message: null },
+    { label: 'an expected CRASH', test: { status: 'CRASH', color: 'red' }, logged: [], status: 'EXPECTED-FAIL', message: null },
+    { label: 'an expected reftest FAIL', test: { status: 'FAIL', color: 'green' }, logged: [], status: 'EXPECTED-FAIL', message: null },
+    { label: 'an expected TIMEOUT', test: { status: 'TIMEOUT', color: 'yellow', message: 'timed out' }, logged: [], status: 'EXPECTED-FAIL', message: 'timed out' },
+    {
+        label: 'a test disabled in its metadata',
+        test: { status: 'SKIP', color: 'yellow', message: 'disabled: https://bugzilla.mozilla.org/show_bug.cgi?id=1' },
+        logged: [],
+        status: 'SKIP',
+        message: 'disabled: https://bugzilla.mozilla.org/show_bug.cgi?id=1',
+    },
+    {
+        label: 'OK with an expected subtest failure',
+        test: { status: 'OK', color: 'green' },
+        logged: [{ name: 'KNOWN-FAIL', color: 'yellow', subtest: 's1' }],
+        status: 'PASS',
+        message: null,
+    },
+    {
+        label: 'OK with a known intermittent subtest pass',
+        test: { status: 'OK', color: 'yellow' },
+        logged: [{ name: 'KNOWN-INTERMITTENT-PASS', color: 'yellow', subtest: 's1' }],
+        status: 'PASS',
+        message: null,
+    },
+    { label: 'a known intermittent OK', test: { status: 'OK', expected: 'TIMEOUT', color: 'yellow' }, logged: [], status: 'PASS', message: null },
+
+    // The test's own result is not the expected one.
+    { label: 'an unexpected ERROR', test: { status: 'ERROR', expected: 'OK', color: 'red', message: 'e' }, logged: [], status: 'FAIL', message: 'e' },
+    { label: 'an unexpected PRECONDITION_FAILED', test: { status: 'PRECONDITION_FAILED', expected: 'OK', color: 'orange' }, logged: [], status: 'FAIL', message: null },
+    { label: 'an unexpected CRASH', test: { status: 'CRASH', expected: 'OK', color: 'red' }, logged: [], status: 'CRASH', message: null },
+    {
+        // The pages show what failed first, as they do for a failure.
+        label: 'an unexpected TIMEOUT wins over a failing subtest',
+        test: { status: 'TIMEOUT', expected: 'OK', color: 'yellow', message: 't' },
+        logged: [FAIL],
+        status: 'TIMEOUT',
+        message: 'assert_true',
+        lines: ['assert_true'],
+    },
+    {
+        // Unlike a timeout, it keeps its own message.
+        label: 'an unexpected CRASH after a failing check',
+        test: { status: 'CRASH', expected: 'OK', color: 'red', message: 'crashed' },
+        logged: [FAIL],
+        status: 'CRASH',
+        message: 'crashed',
+        lines: ['assert_true'],
+    },
+    { label: 'an unexpected OK', test: { status: 'OK', expected: 'ERROR', color: 'orange' }, logged: [], status: 'UNEXPECTED-PASS', message: null },
+
+    // A known intermittent result of the test itself: a failure when a pass is expected first.
+    {
+        label: '[PASS, FAIL] that failed',
+        test: { status: 'FAIL', expected: 'PASS', known_intermittent: 'FAIL', color: 'yellow', message: 'm' },
+        logged: [],
+        status: 'FAIL',
+        message: 'm',
+    },
+    {
+        label: '[OK, TIMEOUT] that timed out',
+        test: { status: 'TIMEOUT', expected: 'OK', known_intermittent: 'TIMEOUT', color: 'yellow', message: 't' },
+        logged: [],
+        status: 'TIMEOUT',
+        message: 't',
+    },
+    {
+        label: '[TIMEOUT, FAIL] that failed',
+        test: { status: 'FAIL', expected: 'TIMEOUT', known_intermittent: 'FAIL', color: 'yellow', message: 'm' },
+        logged: [],
+        status: 'EXPECTED-FAIL',
+        message: 'm',
+    },
+    {
+        label: '[TIMEOUT, FAIL] that failed, in an older profile',
+        test: { status: 'FAIL', expected: 'TIMEOUT', color: 'yellow', message: 'm' },
+        logged: [],
+        status: 'EXPECTED-FAIL',
+        message: 'm',
+    },
+    {
+        label: '[FAIL, TIMEOUT] that timed out',
+        test: { status: 'TIMEOUT', expected: 'FAIL', known_intermittent: 'TIMEOUT', color: 'yellow', message: 't' },
+        logged: [],
+        status: 'EXPECTED-FAIL',
+        message: 't',
+    },
+    {
+        label: 'a TIMEOUT where only FAIL is expected',
+        test: { status: 'TIMEOUT', expected: 'FAIL', color: 'yellow', message: 't' },
+        logged: [],
+        status: 'TIMEOUT',
+        message: 't',
+    },
+    {
+        label: 'a FAIL where only TIMEOUT is expected',
+        test: { status: 'FAIL', expected: 'TIMEOUT', color: 'orange', message: 'm' },
+        logged: [],
+        status: 'FAIL',
+        message: 'm',
+    },
+    {
+        // So is an older profile's [TIMEOUT, ERROR]: only yellow says known intermittent there.
+        label: 'an ERROR where only TIMEOUT is expected',
+        test: { status: 'ERROR', expected: 'TIMEOUT', color: 'red', message: 'e' },
+        logged: [],
+        status: 'FAIL',
+        message: 'e',
+    },
+    { label: 'a CRASH where only TIMEOUT is expected', test: { status: 'CRASH', expected: 'TIMEOUT', color: 'red' }, logged: [], status: 'CRASH', message: null },
+    {
+        label: '[TIMEOUT, CRASH] that crashed',
+        test: { status: 'CRASH', expected: 'TIMEOUT', known_intermittent: 'CRASH', color: 'red' },
+        logged: [],
+        status: 'EXPECTED-FAIL',
+        message: null,
+    },
+    {
+        label: '[TIMEOUT, FAIL] that failed, with an unexpected subtest failure',
+        test: { status: 'FAIL', expected: 'TIMEOUT', known_intermittent: 'FAIL', color: 'orange', unexpected_subtests: 1 },
+        logged: [FAIL],
+        status: 'FAIL',
+        message: 'assert_true',
+        lines: ['assert_true'],
+    },
+
+    // The subtests decide.
+    {
+        label: 'OK with an unexpected subtest failure',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 1 },
+        logged: [FAIL],
+        status: 'FAIL',
+        message: 'assert_true',
+        lines: ['assert_true'],
+    },
+    {
+        label: 'OK with a flaky subtest: [PASS, FAIL] that failed',
+        test: { status: 'OK', color: 'yellow' },
+        logged: [{ name: 'KNOWN-INTERMITTENT-FAIL', color: 'yellow', expected: 'PASS', subtest: 's1' }],
+        status: 'FAIL',
+        message: 's1',
+        lines: ['s1'],
+    },
+    {
+        label: 'OK with a subtest failing another way: [TIMEOUT, NOTRUN] that did not run',
+        test: { status: 'OK', color: 'yellow' },
+        logged: [{ name: 'KNOWN-INTERMITTENT-NOTRUN', color: 'yellow', expected: 'TIMEOUT', subtest: 's1' }],
+        status: 'PASS',
+        message: null,
+    },
+    {
+        label: 'OK with a known intermittent subtest failure, in an older profile',
+        test: { status: 'OK', color: 'yellow' },
+        logged: [{ name: 'KNOWN-INTERMITTENT-FAIL', color: 'yellow', subtest: 's1' }],
+        status: 'PASS',
+        message: null,
+    },
+    {
+        label: 'a flaky subtest, and a failure that is only counted',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 1, message: 'leak' },
+        logged: [{ name: 'KNOWN-INTERMITTENT-FAIL', color: 'yellow', expected: 'PASS', subtest: 's1' }],
+        status: 'FAIL',
+        message: 's1',
+        lines: ['s1'],
+    },
+    {
+        label: 'an expected TIMEOUT with an unexpected subtest failure',
+        test: { status: 'TIMEOUT', color: 'yellow', unexpected_subtests: 1, message: 'timed out' },
+        logged: [FAIL],
+        status: 'FAIL',
+        message: 'assert_true',
+        lines: ['assert_true'],
+    },
+    {
+        label: 'an expected ERROR with an unexpected subtest failure',
+        test: { status: 'ERROR', color: 'red', unexpected_subtests: 1 },
+        logged: [FAIL],
+        status: 'FAIL',
+        message: 'assert_true',
+        lines: ['assert_true'],
+    },
+    {
+        label: 'OK with only an unexpected subtest pass',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 1 },
+        logged: [UNEXPECTED_PASS],
+        status: 'UNEXPECTED-PASS',
+        message: null,
+        lines: ['s2'],
+    },
+    {
+        label: 'an expected TIMEOUT with only an unexpected subtest pass',
+        test: { status: 'TIMEOUT', color: 'yellow', unexpected_subtests: 1 },
+        logged: [UNEXPECTED_PASS],
+        status: 'UNEXPECTED-PASS',
+        message: null,
+        lines: ['s2'],
+    },
+    {
+        // Orange for its subtest, not for itself.
+        label: 'an expected PRECONDITION_FAILED with only an unexpected subtest pass',
+        test: { status: 'PRECONDITION_FAILED', color: 'orange', unexpected_subtests: 1 },
+        logged: [UNEXPECTED_PASS],
+        status: 'UNEXPECTED-PASS',
+        message: null,
+        lines: ['s2'],
+    },
+    {
+        label: 'a failure wins over an unexpected pass logged before it',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 2 },
+        logged: [UNEXPECTED_PASS, FAIL],
+        status: 'FAIL',
+        message: 'assert_true',
+        lines: ['assert_true', 's2'],
+    },
+    {
+        label: 'OK with a failure counted, and no marker for it',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 1, message: 'leak' },
+        logged: [],
+        status: 'FAIL',
+        message: 'leak',
+    },
+    {
+        label: 'more unexpected results than the markers explain',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 2 },
+        logged: [UNEXPECTED_PASS],
+        status: 'FAIL',
+        message: null,
+        lines: ['s2'],
+    },
+    {
+        label: 'an expected TIMEOUT with a failure counted, and no marker for it',
+        test: { status: 'TIMEOUT', color: 'yellow', unexpected_subtests: 1, message: 'timed out' },
+        logged: [],
+        status: 'FAIL',
+        message: 'timed out',
+    },
+    {
+        label: 'a failed result that says nothing',
+        test: { status: 'OK', color: 'orange', unexpected_subtests: 1, message: 'leak' },
+        logged: [{ name: 'FAIL', color: 'orange' }],
+        status: 'FAIL',
+        message: 'leak',
+        lines: [null],
+    },
+
+    // Not a result at all.
+    { label: 'a marker with no status', test: {}, logged: [], status: 'UNKNOWN', message: null },
+
     // A first attempt has no `expected`: the `retry` group says it was one.
     {
         label: 'a first attempt that failed, and its rerun',
@@ -206,15 +460,7 @@ export const RUN_STATUS_SCENARIOS: RunStatusScenario[] = [
         status: 'SKIP',
         message: "skip-if: os == 'linux'",
     },
-    {
-        label: 'a skip that gives no reason',
-        id: 'toolkit/x/test_skip_no_reason.js',
-        path: 'toolkit/x/test_skip_no_reason.js',
-        test: { status: 'SKIP', color: 'yellow' },
-        logged: [],
-        status: null,
-        message: null,
-    },
+    { label: 'a skip that gives no reason', test: { status: 'SKIP', color: 'yellow' }, logged: [], status: null, message: null },
 
     // The lines of a run, and only its own.
     {
@@ -378,7 +624,12 @@ export function scenariosProfile(scenarios: readonly RunStatusScenario[] = RUN_S
     const runs: ScenarioRun[] = [];
 
     scenarios.forEach((scenario, index) => {
-        const { id, path } = scenario;
+        // A variant with a slash in every other URL, and one Mozilla test.
+        const url = `/dom/scenario-${index}.html${index % 2 === 0 ? '?url=/common/x.html' : ''}`;
+        const id = scenario.id ?? (index === 0 ? '/_mozilla/dom/scenario-0.html' : url);
+        const path =
+            scenario.path ??
+            (index === 0 ? 'testing/web-platform/mozilla/tests/dom/scenario-0.html' : `testing/web-platform/tests${url}`);
         const origin = index * SLOT;
 
         scenario.logged.forEach((line, offset) => {

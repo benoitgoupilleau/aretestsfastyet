@@ -253,7 +253,7 @@ interface CrashMarker {
     signature: string | null;
     minidump: string | null;
     reason: string | null;
-    /** Set once a `CRASH`-status test marker has claimed it. */
+    /** Set once a run that ended `CRASH`, expected or not, has claimed it. */
     consumed: boolean;
 }
 
@@ -381,11 +381,11 @@ export function parseTestMarkers(
         const partitioned = partitionMarkerMessages(lines);
         const details = lines.filter((line) => uploadedProfileName(line.message) === null);
         let minidump: string | null = null;
-        if (status === 'CRASH') {
+        if (data.status === 'CRASH') {
             // Claim the crash marker inside this test's range, so it is not
-            // also emitted as a synthetic entry below. Matched on the raw
-            // `data.test`, which still carries the manifest prefix the path
-            // above had stripped.
+            // also emitted as a synthetic entry below, even when the crash was
+            // expected. Matched on the raw `data.test`, which still carries the
+            // manifest prefix the path above had stripped.
             const matching = crashMarkers.find(
                 (crash) =>
                     !crash.consumed &&
@@ -395,8 +395,10 @@ export function parseTestMarkers(
             );
             if (matching !== undefined) {
                 matching.consumed = true;
-                message ??= normalizeMessage(matching.signature);
-                minidump = matching.minidump;
+                if (status === 'CRASH') {
+                    message ??= normalizeMessage(matching.signature);
+                    minidump = matching.minidump;
+                }
             }
         }
 

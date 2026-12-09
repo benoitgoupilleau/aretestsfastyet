@@ -6,6 +6,8 @@
  * test path at all — a manifest, an xpcshell selftest name, a range marker's text.
  */
 
+import { isWptPath, isWptTestPath, wptRepoPath } from './wpt-path.ts';
+
 /** Why an id yielded no test path. */
 export type TestPathDropReason = 'no-id' | 'not-a-test-path';
 
@@ -37,7 +39,15 @@ export function stripManifestPrefix(id: string): string {
  * manifest, the text of a `Text` marker, a path typed by a reader.
  */
 export function isTestFilePath(path: string): boolean {
+    if (isWptPath(path)) {
+        return isWptTestPath(path);
+    }
     return /\.(js|html|xhtml|xml)$/.test(path);
+}
+
+/** A test id as a repository path: a wpt id is a URL, "/dom/foo.html?variant". */
+function repoPathOf(id: string): string {
+    return wptRepoPath(id) ?? stripManifestPrefix(id);
 }
 
 /** The path the aggregates use, from a marker's test id, or `null`. */
@@ -45,7 +55,7 @@ export function normalizeTestPath(id: string | null | undefined): string | null 
     if (id === null || id === undefined || id === '') {
         return null;
     }
-    const path = stripManifestPrefix(id);
+    const path = repoPathOf(id);
     return isTestFilePath(path) ? path : null;
 }
 
@@ -63,7 +73,7 @@ export function markerTestPath(id: string | null | undefined): string | null {
     if (id === null || id === undefined || id === '') {
         return null;
     }
-    const path = stripManifestPrefix(id);
+    const path = repoPathOf(id);
     return TEST_FILE_PATH.test(path) ? path : null;
 }
 

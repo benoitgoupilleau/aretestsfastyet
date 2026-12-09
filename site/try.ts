@@ -212,6 +212,7 @@
 
 import { OLD_RESOURCE_USAGE_PROFILE_PATH, resourceUsageProfilePath } from '../lib/links.ts';
 import { stripChunkSuffix } from '../lib/model/job-name.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import { el, searchBox } from './drilldown-render.ts';
 import { fetchFlakiness, mitten, paintFlakinessCell } from './flakiness-fetch.ts';
 import { type AssertionItem, renderAssertionItem } from './assertion-render.ts';
@@ -1669,7 +1670,7 @@ function renderJobDetailRow(
     const builds = extractBuildTypes(job.jobName);
     const profilerUrl = getProfilerUrl(
         { taskId: job.taskId, retryId: job.retryId, jobName: job.jobName, date: pushTime },
-        test.path.split('/').pop()
+        splitTestPath(test.path).name
     );
 
     const jobStatuses = new Set<string>();
@@ -2158,7 +2159,7 @@ function profilerLink(
         profile.retryId,
         profile.filename
     );
-    const leaf = testPath.split('/').pop();
+    const leaf = splitTestPath(testPath).name;
     const url = getProfilerUrl({
         profile: artifactUrl,
         profileName: `${profile.jobName} — ${leaf}`,

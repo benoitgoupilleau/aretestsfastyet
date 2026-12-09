@@ -1066,6 +1066,30 @@ test('the worker and the CLI derive the same path from a marker id', () => {
         // A pytest test is not the file it is in, whatever its parameter looks like.
         ['testing/mochitest/tests/python/test_mochitest_integration.py::test_output_pass[plain-selftest]', null],
         ['testing/mochitest/tests/python/test_x.py::test_y[a/b.html]', null],
+        // wpt ids are URLs, variant included; a wpt test can have any extension.
+        ['/dom/nodes/Node-cloneNode.html', 'testing/web-platform/tests/dom/nodes/Node-cloneNode.html'],
+        ['/close-watcher/basic.html?dialog', 'testing/web-platform/tests/close-watcher/basic.html?dialog'],
+        [
+            '/fetch/a.any.worker.html?url=/common/b.html#frag',
+            'testing/web-platform/tests/fetch/a.any.worker.html?url=/common/b.html#frag',
+        ],
+        ['/_mozilla/dom/classList.html', 'testing/web-platform/mozilla/tests/dom/classList.html'],
+        [
+            '/webdriver/tests/classic/get_title/get.py',
+            'testing/web-platform/tests/webdriver/tests/classic/get_title/get.py',
+        ],
+        [
+            '/svg/painting/reftests/paint-order-001.svg',
+            'testing/web-platform/tests/svg/painting/reftests/paint-order-001.svg',
+        ],
+        // A variant that holds `::` is not a pytest id.
+        [
+            '/css/css-view-transitions/web-animations-api-parse-pseudo-argument.html?first-pseudo=::view-transition-group(first)',
+            'testing/web-platform/tests/css/css-view-transitions/web-animations-api-parse-pseudo-argument.html?first-pseudo=::view-transition-group(first)',
+        ],
+        // Already a wpt repository path: a test, a variant.
+        ['testing/web-platform/tests/dom/a.xht', 'testing/web-platform/tests/dom/a.xht'],
+        ['testing/web-platform/tests/dom/a.html?v=/b/', 'testing/web-platform/tests/dom/a.html?v=/b/'],
     ];
     for (const [id, path] of cases) {
         const profile = testMarkersProfile([{ test: id, status: 'PASS' }]);
@@ -1454,6 +1478,116 @@ test('both sides read every run the same way: paths, statuses, messages and line
         [],
         'no parallel phase in the profile, so no status names one'
     );
+});
+
+test('a wpt test that ran twice keeps the subtests of each run apart, on both sides', () => {
+    // An unexpected subtest failure in the first run, none in the second.
+    const id = '/dom/twice.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'FAIL'],
+                markers: {
+                    length: 3,
+                    name: [1, 0, 0],
+                    data: [
+                        { type: 'TestStatus', test: id, subtest: 's1', color: 'orange', message: 'assert_true' },
+                        { type: 'Test', test: id, status: 'OK', color: 'orange', unexpected_subtests: 1 },
+                        { type: 'Test', test: id, status: 'OK', color: 'green' },
+                    ],
+                    startTime: [5, 0, 20],
+                    endTime: [5, 10, 30],
+                },
+            },
+        ],
+    };
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    const expected = [
+        ['FAIL', 'assert_true'],
+        ['PASS', null],
+    ];
+    assert.deepEqual(
+        page.map((run) => [run.status, run.message ?? null]),
+        expected
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.status, run.message]),
+        expected
+    );
+});
+
+test('a wpt crash no test claimed keeps a repository path on both sides', () => {
+    // A crash against a wpt test that had already reported OK.
+    const id = '/webaudio/the-audio-api/the-pannernode-interface/distance-inverse.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'Crash'],
+                markers: {
+                    length: 2,
+                    name: [0, 1],
+                    data: [
+                        { type: 'Test', test: id, status: 'OK', color: 'green' },
+                        { type: 'Crash', test: id, signature: 'sig', minidump: null },
+                    ],
+                    startTime: [0, 50],
+                    endTime: [10, 50],
+                },
+            },
+        ],
+    };
+    const expected = `testing/web-platform/tests${id}`;
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.deepEqual(
+        page.map((run) => [run.path, run.status]),
+        [
+            [expected, 'PASS'],
+            [expected, 'CRASH'],
+        ]
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.path, run.status]),
+        page.map((run) => [run.path, run.status])
+    );
+});
+
+test('a crash its metadata expects is no failure row on either side', () => {
+    const id = '/preload/preload-imagesrcset-selection.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'Crash'],
+                markers: {
+                    length: 2,
+                    name: [0, 1],
+                    data: [
+                        { type: 'Test', test: id, status: 'CRASH', color: 'red' },
+                        { type: 'Crash', test: id, signature: '@ mozilla::PreloadService::PreloadOrCoalesce', minidump: 'm.dmp' },
+                    ],
+                    startTime: [0, 90],
+                    endTime: [100, 90],
+                },
+            },
+        ],
+    };
+    const expected = [[`testing/web-platform/tests${id}`, 'EXPECTED-FAIL', null]];
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.deepEqual(
+        page.map((run) => [run.path, run.status, run.message ?? null]),
+        expected
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.path, run.status, run.message]),
+        expected
+    );
+    assert.equal(page[0]!.crashSignature, undefined);
+    assert.equal(cli[0]!.minidump, null);
 });
 
 // --- the manifest prefix: one rule for both, and for all three markers ------

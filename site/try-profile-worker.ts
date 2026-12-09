@@ -11,6 +11,7 @@
 import { indexRuns, markerTestId, runOutcome, statusLineText } from '../lib/model/run-status.ts';
 import { type ProfileThread, resolveStack } from '../lib/model/test-markers.ts';
 import { markerTestPath, normalizeTestPath, stripManifestPrefix } from '../lib/model/test-path.ts';
+import { wptRepoPath } from '../lib/model/wpt-path.ts';
 import type { Timing, TimingMessage } from './try-view.ts';
 
 /** What the main thread posts in. */
@@ -44,7 +45,7 @@ interface CrashMarker {
     startTime: number;
     signature: string | null;
     minidump: string | null;
-    /** A `CRASH` test run has claimed it. */
+    /** A run that ended `CRASH`, expected or not, has claimed it. */
     consumed: boolean;
 }
 
@@ -146,7 +147,8 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
             timing.message = message;
         }
 
-        if (status === 'CRASH') {
+        // A crash the metadata expects is claimed too, and says nothing on its row.
+        if (data.status === 'CRASH') {
             const matchingCrash = crashMarkers.find(
                 (crash) =>
                     crash.testPath === fullTestId &&
@@ -155,10 +157,10 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
             );
             if (matchingCrash) {
                 matchingCrash.consumed = true;
-                if (matchingCrash.signature) {
+                if (status === 'CRASH' && matchingCrash.signature) {
                     timing.crashSignature = matchingCrash.signature;
                 }
-                if (matchingCrash.minidump) {
+                if (status === 'CRASH' && matchingCrash.minidump) {
                     timing.minidump = matchingCrash.minidump;
                 }
             }
@@ -176,7 +178,8 @@ export function extractTestTimings(input: unknown): ProfileTiming[] {
             continue;
         }
         const timing: ProfileTiming = {
-            path: stripManifestPrefix(crash.testPath),
+            // A wpt crash names its test by URL, like the Test marker it missed.
+            path: wptRepoPath(crash.testPath) ?? stripManifestPrefix(crash.testPath),
             duration: 0,
             status: 'CRASH',
             timestamp: profile.meta.startTime + crash.startTime,
