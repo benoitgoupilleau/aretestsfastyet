@@ -13184,7 +13184,7 @@ var REJECTED_GLOBALS = Object.fromEntries(
 var PLANNED_COMMANDS = {};
 function version() {
   if (true) {
-    return "2026.11.15 23:10 UTC";
+    return "2026.12.09 08:00 UTC";
   }
   try {
     const root = dirname(dirname(fileURLToPath(import.meta.url)));

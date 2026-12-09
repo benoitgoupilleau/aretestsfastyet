@@ -50,14 +50,10 @@
  * way. A grep for it finds 19 hits in `cli/` and **none** in `site/`, which
  * reads as "the page does not have this feature" and is false.
  *
- * It is not renamed here, and the reason is a hard boundary rather than
- * reluctance. `isRetry` is set inside `WORKER_CODE` in `site/try.ts` — a
- * `String.raw` block carried verbatim from `old/try.html:862`, which that file
- * documents as untouched precisely so bundling cannot alter marker semantics.
- * The field then crosses a `postMessage` boundary into the page. Renaming it
- * means editing the verbatim block, which is a behaviour risk on the profile
- * parser taken for a vocabulary win. The table above is the cheap half of the
- * fix: a reader who greps either spelling now finds the other.
+ * It is not renamed here. `isRetry` is set by the page's profile worker
+ * (`site/try-profile-worker.ts`), as `old/try.html:862` set it, and crosses a
+ * `postMessage` boundary into the page. The table above is the cheap half of
+ * the fix: a reader who greps either spelling now finds the other.
  *
  * Note the third confusion the names invite and that neither side has: the
  * job-level retry, Taskcluster's `runs/<n>`, is `retryId`, and it is a

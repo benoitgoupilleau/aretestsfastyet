@@ -89,9 +89,9 @@ import {
 /**
  * One execution of one test, as the profile worker extracts it.
  *
- * The shape `site/try-worker.ts` posts back, plus the three fields the main
- * thread stamps on afterwards (`jobName`, `taskId`, `retryId`) and the two the
- * intermittency pass adds (`intermittent`, `passedOnRetry`).
+ * The shape `site/try-profile-worker.ts` posts back, the job's `jobName`,
+ * `taskId` and `retryId` included, plus the two fields the intermittency pass
+ * adds (`intermittent`, `passedOnRetry`).
  *
  * Deliberately a plain interface rather than a class: it crosses a
  * `postMessage` boundary, so it has to be structured-cloneable, and every
@@ -115,9 +115,9 @@ export interface Timing {
      * `cli/commands/try.ts` calls this same field `isRerun`, and the flag below
      * `passedOnRerun` — which is the name `lib/model/execution.ts` owns and the
      * one this repository has settled on. The spelling here is `retry` because
-     * it is set inside `WORKER_CODE`, carried verbatim from `old/try.html`. See
-     * the table in `lib/model/try-jobs.ts`: a grep for one spelling finding
-     * nothing on the other side is how the `--all-jobs` defect survived.
+     * the profile worker sets it so, as `old/try.html` did. See the table in
+     * `lib/model/try-jobs.ts`: a grep for one spelling finding nothing on the
+     * other side is how the `--all-jobs` defect survived.
      */
     isRetry?: boolean | undefined;
     jobName: string;
@@ -1262,10 +1262,8 @@ export function visibleUnblamedGroups(
  * an assertion line — the profiler icon is shown instead — so this predicate is
  * doing two jobs: finding the profile, and suppressing the line.
  *
- * `lib/links.ts` has `uploadedProfileName`, which is the same regex. Not
- * imported, because the page needs it in the *worker* too and the worker's
- * bundle should not pull in the link builders; see `site/try-worker.ts`.
- * Both accept `.json` and `.json.gz`, and a change to one is a change to the
+ * `lib/links.ts` has `uploadedProfileName`, which is the same regex. Both
+ * accept `.json` and `.json.gz`, and a change to one is a change to the
  * other — `lib/links.ts` explains why the `.gz` branch is load-bearing.
  */
 export function extractUploadedProfileName(message: string | null | undefined): string | null {

@@ -136,7 +136,7 @@ export function isStreamedProfile(bytes: Uint8Array): boolean {
 }
 
 /** The marker table shape a Gecko profile's first thread has. */
-interface ProfileThread {
+export interface ProfileThread {
     stringArray?: string[];
     stackTable?: { frame?: number[]; prefix?: (number | null)[] };
     frameTable?: { func?: number[]; line?: (number | null)[] };
@@ -170,12 +170,11 @@ interface ProfileThread {
 /**
  * A marker's stack as text, innermost frame first: `name @ file:line`.
  *
- * The same rendering as `resolveStack` in `site/try.ts`'s worker, which is the
- * shape `try.html`'s stack colouring parses. Leak reports carry their
- * `— description @  0xaddr` inside the function name, so they come out as
- * that colouring expects too.
+ * The shape `try.html`'s stack colouring parses; its profile worker calls this
+ * too. Leak reports carry their `— description @  0xaddr` inside the function
+ * name, so they come out as that colouring expects too.
  */
-function resolveStack(stackIndex: number | null | undefined, thread: ProfileThread): string | null {
+export function resolveStack(stackIndex: number | null | undefined, thread: ProfileThread): string | null {
     const stackTable = thread.stackTable;
     const frameTable = thread.frameTable;
     const funcTable = thread.funcTable;
@@ -284,7 +283,7 @@ interface CrashMarker {
  *   Missing this reports every `fail-if` annotated test as broken.
  * - **The test path may be `manifest.toml:path/to/test.js`**, and only the part
  *   after the colon is the path the aggregates use. `normalizeTestPath` in
- *   `lib/model/test-path.ts` owns that rule; the `site/try.ts` worker copies it.
+ *   `lib/model/test-path.ts` owns that rule, for the worker of `try.html` too.
  * - **`Crash` markers that no test marker claims become synthetic `CRASH`
  *   entries** (`old/try.html:1042`). This is not an edge case. Measured on the
  *   five failed Linux mochitest jobs of try push 717fc67feaa071: four of them
@@ -436,8 +435,8 @@ export function parseTestMarkers(
             // `FAILURE_STATUSES` has always listed `UNEXPECTED-PASS` and this
             // command could not produce it — `data.expected` appeared nowhere
             // in this file — so a shared constant named a value only one of
-            // its two consumers could ever emit. `site/try.ts:455` is the
-            // branch this mirrors, in the same position in the same chain.
+            // its two consumers could ever emit. `site/try-profile-worker.ts`
+            // has the branch this mirrors, in the same position in the same chain.
             status = 'UNEXPECTED-PASS';
         } else if (
             ['TIMEOUT', 'FAIL', 'CRASH', 'PASS'].includes(status) &&

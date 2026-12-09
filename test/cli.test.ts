@@ -4786,7 +4786,7 @@ test('try derives the parallel suffix from the parallel range', async () => {
  * The CRLF fold, end to end through the command.
  *
  * `lib/model/failure-message.ts` owns the rule and `test/try-parity.test.ts`
- * pins the page's worker copy against it. This asserts the third thing neither
+ * pins that the page's worker applies it. This asserts the third thing neither
  * covers: that the CLI's reported `messages` have been through it, so a
  * Windows job's message and a Linux job's message of the same failure are one
  * entry rather than two that print identically.

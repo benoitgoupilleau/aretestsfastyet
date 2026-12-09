@@ -2322,7 +2322,7 @@ test('try counts an UNEXPECTED-PASS as a failure, as the page does', async () =>
  * the constant is read and nothing about where the value comes from. Real
  * profiles never carry that status — the harness records `status: 'PASS'` with
  * an `expected` field, and the page turns the pair into `UNEXPECTED-PASS`
- * (`site/try.ts:455`). `data.expected` appeared nowhere in `cli/commands/try.ts`,
+ * (`site/try-profile-worker.ts`). `data.expected` appeared nowhere in `cli/commands/try.ts`,
  * so a now-wrong `fail-if` annotation was a row on the page and invisible here,
  * while `FAILURE_STATUSES` — shared by both since the hoist — listed a value
  * only one consumer could emit.

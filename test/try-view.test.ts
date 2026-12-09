@@ -1665,9 +1665,9 @@ test('the "profile uploaded in" notice yields the artifact filename', () => {
 });
 
 test('the notice keeps the .gz of a gzipped profile', () => {
-    // Same regex as `uploadedProfileName` (`lib/links.ts`), duplicated for the
-    // worker bundle, so it needs the same coverage: `.json` is a prefix of
-    // `.json.gz`, and a pattern ending at `.json` truncates instead of failing.
+    // Same regex as `uploadedProfileName` (`lib/links.ts`), so it needs the
+    // same coverage: `.json` is a prefix of `.json.gz`, and a pattern ending at
+    // `.json` truncates instead of failing.
     assert.equal(
         extractUploadedProfileName(
             'Found unexpected failures during the test; profile uploaded in profile_test_foo.js.json.gz'
